@@ -565,6 +565,7 @@ class LlamaServerManager:
         idle_seconds: int = 900,
         start_timeout: int = 900,
         ctx: int = 8192,
+        ngl: int = 0,
     ) -> None:
         self.binary = str(Path(binary).expanduser())
         self.model = str(Path(model).expanduser())
@@ -576,6 +577,10 @@ class LlamaServerManager:
         # same server can serve graphify's larger completion requests (the
         # openai backend asks for up to 8192 completion tokens per call).
         self.ctx = int(ctx)
+        # GPU layer offload passed to llama-server (-ngl). 0 = CPU-only (the
+        # long-standing default); a CUDA build with enough free VRAM can set
+        # 99 via the llm_ngl config key to offload all layers.
+        self.ngl = int(ngl)
         self.url = f"http://127.0.0.1:{self.port}"
         self._proc: subprocess.Popen | None = None
         self._idle_timer: threading.Timer | None = None
@@ -742,7 +747,7 @@ class LlamaServerManager:
                 "--host", "127.0.0.1",
                 "--port", str(self.port),
                 "--jinja",
-                "-ngl", "0",
+                "-ngl", str(self.ngl),
             ]
             if self.mmproj:
                 cmd += ["--mmproj", self.mmproj]

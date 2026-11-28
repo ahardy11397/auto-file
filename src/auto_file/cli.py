@@ -130,6 +130,7 @@ def _llm_settings(config_file: Path | None) -> dict[str, Any]:
         "mmproj": str(mmproj) if mmproj else None,
         "port": int(get_config_value("llm_port", 8082, config_file)),
         "idle_seconds": int(get_config_value("llm_idle_seconds", 900, config_file)),
+        "ngl": int(get_config_value("llm_ngl", 0, config_file)),
     }
     return {"backend": "llama.cpp", "server": server, "model": None, "warnings": warnings}
 
