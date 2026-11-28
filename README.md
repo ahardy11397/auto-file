@@ -195,7 +195,37 @@ auto-file undo --last
 # View or set persistent configuration
 auto-file config --show
 auto-file config set dest ~/SortedFiles
+
+# Update the document knowledge graph now (runs on the local model)
+auto-file graph update
+auto-file graph update --force   # full rebuild from scratch (can take hours on CPU)
+
+# Check the graph's state (dirty/pending or clean, and last update time)
+auto-file graph status
 ```
+
+## Document graph
+
+Every document that gets filed is also added to a searchable knowledge graph,
+built by [graphify](https://github.com/safishamsi/graphify) and stored in
+`<dest>/graphify-out/`. Semantic extraction runs on the same local llama.cpp
+Gemma server the sorter uses — nothing ever leaves the machine.
+
+- The watcher marks the graph dirty after each successful filing; about ten
+  minutes after the last filing goes quiet, an update runs in the background
+  covering everything filed since the last one. Failures are logged and
+  retried on the next trigger — filing itself is never affected.
+- Ask the graph questions from the destination root:
+
+```bash
+cd ~/SortedFiles   # your configured dest
+graphify query "what documents do I have about insurance"
+graphify explain "Alpha Lease"
+```
+
+- Configuration (config.json): `graphify_enabled` (default `true`),
+  `graphify_quiet_seconds` (default `600`).
+- Requires the `graphify` CLI on PATH (uv tool install graphifyy).
 
 ## Development & Testing
 
