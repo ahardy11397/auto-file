@@ -3,7 +3,9 @@
 import json as _json
 import subprocess
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 from PIL import Image
 import pytest
@@ -942,6 +944,29 @@ def test_manager_never_kills_a_foreign_pid_from_the_pidfile(tmp_path, monkeypatc
         victim.wait(timeout=5)
 
 
+def _wait_for_execve(pid: int, binary_name: str, model_name: str, timeout: float = 10.0) -> None:
+    """Wait until ``pid``'s cmdline is stable and carries binary+model.
+
+    The fake server is a ``#!/usr/bin/env python3`` script, so the child goes
+    through two execs (env -> python3). A /proc/<pid>/cmdline read landing
+    mid-execve can come back empty or truncated, which the manager's
+    ownership check reads as "not our process". Under load that second exec
+    can still be in flight milliseconds after Popen returns, so tests that
+    rely on the ownership check must wait it out first.
+    """
+    want_binary = binary_name.encode()
+    want_model = model_name.encode()
+    deadline = time.monotonic() + timeout
+    last: bytes | None = None
+    while time.monotonic() < deadline:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ")
+        if raw == last and want_binary in raw and want_model in raw:
+            return
+        last = raw
+        time.sleep(0.05)
+    raise AssertionError(f"process {pid} cmdline never stabilized: {last!r}")
+
+
 def test_manager_kills_the_orphan_it_started(tmp_path, monkeypatch):
     """The ownership check must not disable cleanup of our own server."""
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -957,6 +982,7 @@ def test_manager_kills_the_orphan_it_started(tmp_path, monkeypatch):
     try:
         mgr._pidfile.parent.mkdir(parents=True, exist_ok=True)
         mgr._pidfile.write_text(str(proc.pid))
+        _wait_for_execve(proc.pid, binary.name, model.name)
         assert mgr._pidfile_pid() == proc.pid
 
         mgr.shutdown()
