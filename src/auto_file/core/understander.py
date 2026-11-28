@@ -564,6 +564,7 @@ class LlamaServerManager:
         port: int = 8082,
         idle_seconds: int = 900,
         start_timeout: int = 900,
+        ctx: int = 8192,
     ) -> None:
         self.binary = str(Path(binary).expanduser())
         self.model = str(Path(model).expanduser())
@@ -571,6 +572,10 @@ class LlamaServerManager:
         self.port = int(port)
         self.idle_seconds = int(idle_seconds)
         self.start_timeout = int(start_timeout)
+        # Context window for the spawned llama-server. Defaults to 8k so the
+        # same server can serve graphify's larger completion requests (the
+        # openai backend asks for up to 8192 completion tokens per call).
+        self.ctx = int(ctx)
         self.url = f"http://127.0.0.1:{self.port}"
         self._proc: subprocess.Popen | None = None
         self._idle_timer: threading.Timer | None = None
@@ -730,7 +735,7 @@ class LlamaServerManager:
             cmd = [
                 self.binary,
                 "-m", self.model,
-                "-c", "4096",
+                "-c", str(self.ctx),
                 "--host", "127.0.0.1",
                 "--port", str(self.port),
                 "--jinja",
