@@ -232,7 +232,7 @@ graphify explain "Alpha Lease"
 ```bash
 uv sync                      # install dependencies
 uv sync --extra llm          # add the optional transformers backend
-uv run pytest                # run the full test suite (227 tests)
+uv run pytest                # run the full test suite
 ```
 
 ## Project layout

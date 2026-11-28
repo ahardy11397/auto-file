@@ -588,8 +588,11 @@ class LlamaServerManager:
         self._pidfile = (
             Path.home() / ".local" / "state" / "auto-file" / f"llama-server-{self.port}.pid"
         )
-        # Never leave a multi-GB model server running after this process exits.
-        atexit.register(self.shutdown)
+        # Never leave a multi-GB model server running after this process exits
+        # — but only when THIS process spawned it. A manager that merely
+        # adopted a server another process owns (e.g. a short-lived CLI
+        # command while the watcher runs) must not kill it at exit.
+        atexit.register(self._atexit_shutdown)
 
     # -- process ownership ------------------------------------------------
 
@@ -844,6 +847,16 @@ class LlamaServerManager:
         """Stop the server. Safe to call more than once."""
         with self._lock:
             self._stop_locked()
+
+    def _atexit_shutdown(self) -> None:
+        """Process-exit cleanup: only a server we spawned is ours to kill.
+
+        An adopted server (spawned by the watcher or another process) keeps
+        running — its own process manages its lifecycle.
+        """
+        if self._proc is None:
+            return
+        self.shutdown()
 
 
 class GemmaUnderstander:
@@ -1235,6 +1248,16 @@ class GemmaUnderstander:
         if self._server_mgr is not None:
             return self._server_mgr.available
         return self.llama_url is not None
+
+    @property
+    def server_manager(self) -> LlamaServerManager | None:
+        """The on-demand llama-server manager this understander owns (or None).
+
+        Exposed so the document-graph updater can share ONE manager instance —
+        its in-flight guard only protects against its own idle timer, so two
+        managers on the same port would kill each other's requests.
+        """
+        return self._server_mgr
 
     def shutdown_server(self) -> None:
         """Stop the on-demand llama-server, if this understander owns one."""

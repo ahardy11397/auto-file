@@ -542,16 +542,25 @@ def undo(
         raise typer.Exit(code=1)
 
 
+_UNSET = object()
+
+
 def _graphify_updater_from_config(
     config_file: Path | None,
     dest: Path | None = None,
     state_dir: Path | None = None,
+    server: Any = _UNSET,
 ) -> GraphifyUpdater | None:
     """Build the document-graph updater from config, or None when disabled.
 
     Returns None when graphify is disabled ('graphify_enabled': false) or no
     destination root is configured. A dirty marker left over from a previous
     watcher session schedules a catch-up update.
+
+    ``server``: pass the executor's LlamaServerManager to share ONE instance —
+    the in-flight guard only protects against its own instance's idle timer,
+    so two managers on the same port would kill each other's requests. When
+    omitted, a manager is built from the config's llama.cpp server settings.
     """
     if not bool(get_config_value("graphify_enabled", True, config_file)):
         return None
@@ -559,8 +568,9 @@ def _graphify_updater_from_config(
     if resolved_dest is None:
         return None
 
-    llm = _llm_settings(config_file)
-    server = LlamaServerManager(**llm["server"]) if llm["server"] else None
+    if server is _UNSET:
+        llm = _llm_settings(config_file)
+        server = LlamaServerManager(**llm["server"]) if llm["server"] else None
     updater = GraphifyUpdater(
         dest_root=resolved_dest,
         server=server,
@@ -824,7 +834,14 @@ def watch(
             get_config_value("min_understanding_chars", 120, config_file)
         ),
     )
-    graph_updater = _graphify_updater_from_config(config_file, target_dest)
+    graph_updater = _graphify_updater_from_config(
+        config_file,
+        target_dest,
+        # Share the executor's manager instance: its begin_request()/end_request()
+        # guard is per-instance, so a second manager on the same port would let
+        # the executor's idle timer kill the server mid-graph-update.
+        server=getattr(executor.understander, "server_manager", None),
+    )
 
     def _on_file_processed(res: PipelineResult) -> None:
         # Graph update is best-effort: never let it break filing.

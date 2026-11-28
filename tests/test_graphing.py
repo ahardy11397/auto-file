@@ -292,41 +292,6 @@ def _wired_callback(updater):
     return _on_processed
 
 
-def _run_one_file_through_watcher(tmp_path, status):
-    from auto_file.core.executor import PipelineResult
-    from auto_file.core.watcher import FolderWatcher
-
-    inbox = tmp_path / "inbox"
-    inbox.mkdir(exist_ok=True)
-    cabinet = tmp_path / "cabinet"
-    cabinet.mkdir(exist_ok=True)
-
-    class StubExecutor:
-        def process_file(self, path, force=False, **kwargs):
-            return PipelineResult(
-                status=status,
-                original_path=path,
-                destination_path=cabinet / path.name,
-                proposed_relative_path=Path(path.name),
-                details={},
-            )
-
-        def shutdown(self):
-            pass
-
-    (inbox / "alpha-note.txt").write_text("hello world note")
-    watcher = FolderWatcher(
-        inbox_dir=inbox,
-        executor=StubExecutor(),
-        debounce_seconds=0.0,
-        on_processed=None,
-    )
-    # Drive the real path once: queue -> worker -> process -> callback.
-    watcher._queue_file(inbox / "alpha-note.txt")
-    result = watcher._process_file_safe(inbox / "alpha-note.txt")
-    return result
-
-
 def test_moved_result_marks_graph_dirty_via_callback(tmp_path):
     updater = GraphifyUpdater(dest_root=tmp_path / "cabinet", server=None, state_dir=tmp_path)
     from auto_file.core.executor import PipelineResult
@@ -450,3 +415,173 @@ def test_watch_command_wires_graph_updater_end_to_end(tmp_path, monkeypatch):
     )
     callback(dup)
     assert not (state_dir / "graph-dirty").exists()
+
+
+# -- server-instance sharing + atexit fixes (review findings 1 & 2) ----------
+
+
+def _write_fake_llama_server(tmp_path):
+    binary = tmp_path / "llama-server"
+    binary.write_text(
+        "#!/usr/bin/env python3\nimport time\ntime.sleep(300)\n", encoding="utf-8"
+    )
+    binary.chmod(0o755)
+    model = tmp_path / "gemma-test.gguf"
+    model.write_text("placeholder", encoding="utf-8")
+    return binary, model
+
+
+def test_understander_exposes_its_server_manager():
+    from auto_file.core.understander import GemmaUnderstander
+
+    u = GemmaUnderstander(
+        mock=False,
+        llama_server={
+            "binary": "/usr/bin/llama-server",
+            "model": "/tmp/x.gguf",
+            "port": 8091,
+        },
+    )
+    assert u.server_manager is u._server_mgr
+    u2 = GemmaUnderstander(mock=True)
+    assert u2.server_manager is None
+
+
+def test_factory_uses_the_provided_server_instance(tmp_path):
+    from auto_file.cli import _graphify_updater_from_config
+
+    dest = tmp_path / "cabinet"
+    dest.mkdir()
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"dest": str(dest), "llm_backend": "none"}))
+    provided = LlamaServerManager(binary="/usr/bin/llama-server", model="/tmp/x.gguf", port=8093)
+    updater = _graphify_updater_from_config(cfg, dest, server=provided)
+    assert updater is not None and updater.server is provided
+
+
+def test_watch_passes_the_executor_server_manager_to_the_factory(tmp_path, monkeypatch):
+    """The watcher must share ONE manager instance (finding 1 regression)."""
+    from typer.testing import CliRunner
+
+    from auto_file import cli as cli_mod
+
+    real_factory = cli_mod._graphify_updater_from_config
+    captured = {}
+
+    def spy(config_file, dest=None, state_dir=None, server="__unset__"):
+        captured["server"] = server
+        return real_factory(config_file, dest, state_dir, server)
+
+    monkeypatch.setattr(cli_mod, "_graphify_updater_from_config", spy)
+    # Rebind the callback capture (the earlier e2e test already patched these;
+    # monkeypatch scoping is per-test so set them up again here).
+    captured_watcher = {}
+
+    class FakeWatcher:
+        def __init__(self, **kwargs):
+            captured_watcher.update(kwargs)
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(cli_mod, "FolderWatcher", FakeWatcher)
+    real_sleep = cli_mod.time.sleep
+
+    def fake_sleep(_seconds):
+        real_sleep(0.01)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_mod.time, "sleep", fake_sleep)
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    dest = tmp_path / "cabinet"
+    dest.mkdir()
+    cfg = tmp_path / "config.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "inbox": str(inbox),
+                "dest": str(dest),
+                "llm_backend": "llama.cpp",
+                "llm_model": str(tmp_path / "gemma-test.gguf"),
+                "llm_binary": str(tmp_path / "llama-server"),
+                "llm_port": 8095,
+            }
+        )
+    )
+    (tmp_path / "llama-server").write_text("#!/bin/sh\n", encoding="utf-8")
+    (tmp_path / "llama-server").chmod(0o755)
+    (tmp_path / "gemma-test.gguf").write_text("placeholder", encoding="utf-8")
+
+    result = CliRunner().invoke(app, ["watch", str(inbox), "--config-file", str(cfg)])
+    assert result.exit_code == 0
+    assert isinstance(captured["server"], LlamaServerManager)
+    # Identity: the same instance the executor's understander holds.
+    executor = captured_watcher["executor"]
+    assert captured["server"] is executor.understander.server_manager
+
+
+def test_atexit_shutdown_spares_an_adopted_server(tmp_path):
+    """A CLI process that only adopted the watcher's server must not kill it at exit."""
+    binary, model = _write_fake_llama_server(tmp_path)
+    proc = subprocess.Popen([str(binary), "-m", str(model), "--port", "8096"])
+    try:
+        mgr = LlamaServerManager(binary=str(binary), model=str(model), port=8096)
+        mgr._pidfile.parent.mkdir(parents=True, exist_ok=True)
+        mgr._pidfile.write_text(str(proc.pid))
+        # Wait out the two-stage exec (env -> python3) so the ownership check
+        # reads a stable cmdline (same race _wait_for_execve guards in
+        # test_understander.py).
+        deadline = time.monotonic() + 10
+        last = None
+        while time.monotonic() < deadline:
+            raw = Path(f"/proc/{proc.pid}/cmdline").read_bytes().replace(b"\0", b" ")
+            if raw == last and b"llama-server" in raw and b"gemma-test.gguf" in raw:
+                break
+            last = raw
+            time.sleep(0.05)
+        assert mgr._proc is None  # adopted, never spawned
+        mgr._atexit_shutdown()
+        assert proc.poll() is None  # still alive
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+        mgr._clear_pidfile()
+
+
+def test_atexit_shutdown_still_kills_a_server_we_spawned(tmp_path):
+    binary, model = _write_fake_llama_server(tmp_path)
+    mgr = LlamaServerManager(binary=str(binary), model=str(model), port=8097)
+    proc = subprocess.Popen([str(binary), "-m", str(model), "--port", "8097"])
+    mgr._proc = proc
+    mgr._write_pidfile(proc.pid)
+    try:
+        mgr._atexit_shutdown()
+        assert proc.wait(timeout=10) is not None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        mgr._clear_pidfile()
+
+
+def test_update_now_nonzero_exit_keeps_marker(tmp_path, monkeypatch):
+    class FakeServer:
+        url = "http://127.0.0.1:8082"
+        def ensure_running(self): return True
+        def begin_request(self): pass
+        def end_request(self): pass
+
+    monkeypatch.setattr("auto_file.core.graphing.shutil.which", lambda name: "/usr/local/bin/graphify")
+    monkeypatch.setattr(
+        "auto_file.core.graphing.subprocess.run",
+        lambda cmd, env=None, **kw: subprocess.CompletedProcess(cmd, 3, stdout="", stderr="boom"),
+    )
+    updater = GraphifyUpdater(dest_root=tmp_path, server=FakeServer(), state_dir=tmp_path)
+    updater.mark_dirty()
+    assert updater.update_now() is False
+    assert updater.dirty
