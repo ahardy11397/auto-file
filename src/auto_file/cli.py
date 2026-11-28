@@ -27,7 +27,9 @@ from auto_file.config import (
     set_config_value,
 )
 from auto_file.core.executor import FilePipelineExecutor, PipelineResult
+from auto_file.core.graphing import GraphifyUpdater
 from auto_file.core.taxonomy import load_taxonomy, taxonomy_to_yaml
+from auto_file.core.understander import LlamaServerManager
 from auto_file.core.watcher import FolderWatcher
 from auto_file.storage.audit import (
     AuditLedger,
@@ -38,6 +40,8 @@ app = typer.Typer(
     help="Auto-File System: Automated local file organizer",
     add_completion=False,
 )
+graph_app = typer.Typer(help="Manage the document knowledge graph.")
+app.add_typer(graph_app, name="graph")
 console = Console()
 
 DEFAULT_STRUCTURE_FILE = Path.home() / ".config" / "auto-file" / "folder_structure.yaml"
@@ -534,6 +538,93 @@ def undo(
     except RollbackError as exc:
         console.print(f"[red]Rollback failed: {exc}[/red]")
         raise typer.Exit(code=1)
+
+
+def _graphify_updater_from_config(
+    config_file: Path | None,
+    dest: Path | None = None,
+    state_dir: Path | None = None,
+) -> GraphifyUpdater | None:
+    """Build the document-graph updater from config, or None when disabled.
+
+    Returns None when graphify is disabled ('graphify_enabled': false) or no
+    destination root is configured. A dirty marker left over from a previous
+    watcher session schedules a catch-up update.
+    """
+    if not bool(get_config_value("graphify_enabled", True, config_file)):
+        return None
+    resolved_dest = dest or get_default_dest(config_file)
+    if resolved_dest is None:
+        return None
+
+    llm = _llm_settings(config_file)
+    server = LlamaServerManager(**llm["server"]) if llm["server"] else None
+    updater = GraphifyUpdater(
+        dest_root=resolved_dest,
+        server=server,
+        quiet_seconds=float(get_config_value("graphify_quiet_seconds", 600, config_file)),
+        state_dir=state_dir,
+    )
+    if updater.dirty:
+        # Leftover marker from a previous session: schedule the catch-up.
+        updater.mark_dirty()
+    return updater
+
+
+@graph_app.command("update")
+def graph_update(
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Full rebuild from scratch (drops the existing graph). Slow on CPU — hours for a large cabinet.",
+    ),
+    config_file: Optional[Path] = typer.Option(
+        None,
+        "--config-file",
+        help="Path to custom config JSON file.",
+    ),
+) -> None:
+    """Update the document knowledge graph now (runs entirely on the local model)."""
+    updater = _graphify_updater_from_config(config_file)
+    if updater is None:
+        console.print("[red]Error: graphify is disabled or no destination is configured.[/red]")
+        raise typer.Exit(code=1)
+    if updater.server is None:
+        console.print(
+            "[red]Error: no LLM server configured — the graph needs the llama.cpp "
+            "Gemma server (set llm_backend/llm_model).[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    console.print("[cyan]Updating document graph (local model; a first build can take hours)...[/cyan]")
+    if updater.update_now(force=force):
+        console.print(f"[green]Graph updated:[/green] {updater.status()['graph_path']}")
+    else:
+        console.print("[red]Graph update failed — see the journal/output above.[/red]")
+        raise typer.Exit(code=1)
+
+
+@graph_app.command("status")
+def graph_status(
+    config_file: Optional[Path] = typer.Option(
+        None,
+        "--config-file",
+        help="Path to custom config JSON file.",
+    ),
+) -> None:
+    """Show the document graph's dirty state and last update time."""
+    updater = _graphify_updater_from_config(config_file)
+    if updater is None:
+        console.print("Graphify disabled.")
+        raise typer.Exit(code=0)
+
+    info = updater.status()
+    state = "[yellow]dirty (pending update)[/yellow]" if info["dirty"] else "[green]clean[/green]"
+    console.print(f"Document graph: {state}")
+    console.print(f"Graph file: {info['graph_path']}")
+    last = info["last_updated"] or "never"
+    console.print(f"Last updated: {last}")
+    updater.stop()
 
 
 @app.command()

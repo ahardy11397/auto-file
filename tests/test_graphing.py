@@ -219,3 +219,59 @@ def test_update_timer_fires_in_background_thread(tmp_path, monkeypatch):
         time.sleep(0.1)
     updater.stop()
     assert not updater.dirty
+
+
+def test_graph_status_command_reports(tmp_path):
+    from typer.testing import CliRunner
+
+    from auto_file.cli import app
+
+    dest = tmp_path / "cabinet"
+    (dest / "graphify-out").mkdir(parents=True)
+    (dest / "graphify-out" / "graph.json").write_text("{}")
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"dest": str(dest)}))
+    result = CliRunner().invoke(app, ["graph", "status", "--config-file", str(cfg)])
+    assert result.exit_code == 0
+    assert "document graph" in result.output.lower()
+    assert "last updated" in result.output.lower()
+
+
+def test_graph_update_command_without_llm_config_fails_cleanly(tmp_path):
+    from typer.testing import CliRunner
+
+    from auto_file.cli import app
+
+    dest = tmp_path / "cabinet"
+    dest.mkdir()
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"dest": str(dest), "llm_backend": "none"}))
+    result = CliRunner().invoke(app, ["graph", "update", "--config-file", str(cfg)])
+    assert result.exit_code == 1
+
+
+def test_graphify_disabled_config_returns_no_updater(tmp_path):
+    from auto_file.cli import _graphify_updater_from_config
+
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"dest": str(tmp_path / "c"), "graphify_enabled": False}))
+    assert _graphify_updater_from_config(cfg) is None
+
+
+def test_graphify_factory_schedules_catchup_for_leftover_marker(tmp_path):
+    from auto_file.cli import _graphify_updater_from_config
+
+    dest = tmp_path / "cabinet"
+    dest.mkdir()
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"dest": str(dest), "graphify_quiet_seconds": 3600}))
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "graph-dirty").touch()
+
+    updater = _graphify_updater_from_config(cfg, dest, state_dir=tmp_path / "state")
+    try:
+        assert updater is not None
+        assert updater.dirty
+        assert updater.quiet_seconds == 3600
+    finally:
+        updater.stop()
