@@ -6,6 +6,7 @@ rolling back operations, and configuring default preferences.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 import shutil
 import signal
@@ -27,7 +28,7 @@ from auto_file.config import (
     set_config_value,
 )
 from auto_file.core.executor import FilePipelineExecutor, PipelineResult
-from auto_file.core.graphing import GraphifyUpdater
+from auto_file.core.graphing import GraphifyUpdater, status_dirties_graph
 from auto_file.core.taxonomy import load_taxonomy, taxonomy_to_yaml
 from auto_file.core.understander import LlamaServerManager
 from auto_file.core.watcher import FolderWatcher
@@ -43,6 +44,7 @@ app = typer.Typer(
 graph_app = typer.Typer(help="Manage the document knowledge graph.")
 app.add_typer(graph_app, name="graph")
 console = Console()
+logger = logging.getLogger(__name__)
 
 DEFAULT_STRUCTURE_FILE = Path.home() / ".config" / "auto-file" / "folder_structure.yaml"
 
@@ -822,8 +824,16 @@ def watch(
             get_config_value("min_understanding_chars", 120, config_file)
         ),
     )
+    graph_updater = _graphify_updater_from_config(config_file, target_dest)
 
     def _on_file_processed(res: PipelineResult) -> None:
+        # Graph update is best-effort: never let it break filing.
+        if graph_updater is not None:
+            try:
+                if status_dirties_graph(res.status):
+                    graph_updater.mark_dirty()
+            except Exception:
+                logger.warning("Graph dirty-marking failed", exc_info=True)
         status_lower = res.status.lower()
         if status_lower == "moved":
             status_style = "[green]moved[/green]"
@@ -879,6 +889,8 @@ def watch(
         watcher.stop()
         # Never leave a model server running after the watcher stops.
         executor.shutdown()
+        if graph_updater is not None:
+            graph_updater.stop()
         console.print("[green]Watcher stopped cleanly.[/green]")
 
 

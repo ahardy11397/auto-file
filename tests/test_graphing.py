@@ -6,6 +6,7 @@ import threading
 import time
 from pathlib import Path
 
+from auto_file.cli import app
 from auto_file.core.graphing import GraphifyUpdater, status_dirties_graph
 from auto_file.core.understander import LlamaServerManager
 
@@ -275,3 +276,177 @@ def test_graphify_factory_schedules_catchup_for_leftover_marker(tmp_path):
         assert updater.quiet_seconds == 3600
     finally:
         updater.stop()
+
+
+def _wired_callback(updater):
+    """The same wiring watch() installs: mark dirty only on real filings."""
+    from auto_file.core.graphing import status_dirties_graph
+
+    def _on_processed(res):
+        try:
+            if status_dirties_graph(res.status):
+                updater.mark_dirty()
+        except Exception:
+            pass
+
+    return _on_processed
+
+
+def _run_one_file_through_watcher(tmp_path, status):
+    from auto_file.core.executor import PipelineResult
+    from auto_file.core.watcher import FolderWatcher
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir(exist_ok=True)
+    cabinet = tmp_path / "cabinet"
+    cabinet.mkdir(exist_ok=True)
+
+    class StubExecutor:
+        def process_file(self, path, force=False, **kwargs):
+            return PipelineResult(
+                status=status,
+                original_path=path,
+                destination_path=cabinet / path.name,
+                proposed_relative_path=Path(path.name),
+                details={},
+            )
+
+        def shutdown(self):
+            pass
+
+    (inbox / "alpha-note.txt").write_text("hello world note")
+    watcher = FolderWatcher(
+        inbox_dir=inbox,
+        executor=StubExecutor(),
+        debounce_seconds=0.0,
+        on_processed=None,
+    )
+    # Drive the real path once: queue -> worker -> process -> callback.
+    watcher._queue_file(inbox / "alpha-note.txt")
+    result = watcher._process_file_safe(inbox / "alpha-note.txt")
+    return result
+
+
+def test_moved_result_marks_graph_dirty_via_callback(tmp_path):
+    updater = GraphifyUpdater(dest_root=tmp_path / "cabinet", server=None, state_dir=tmp_path)
+    from auto_file.core.executor import PipelineResult
+
+    res = PipelineResult(
+        status="moved",
+        original_path=tmp_path / "inbox" / "alpha-note.txt",
+        destination_path=tmp_path / "cabinet" / "alpha-note.txt",
+        proposed_relative_path=Path("alpha-note.txt"),
+        details={},
+    )
+    _wired_callback(updater)(res)
+    assert updater.dirty
+    updater.stop()
+
+
+def test_duplicate_result_never_marks_graph_dirty(tmp_path):
+    updater = GraphifyUpdater(dest_root=tmp_path / "cabinet", server=None, state_dir=tmp_path)
+    from auto_file.core.executor import PipelineResult
+
+    for status in ("duplicate_skipped", "needs_review", "failed", "preview"):
+        res = PipelineResult(
+            status=status,
+            original_path=tmp_path / "inbox" / "alpha-note.txt",
+            destination_path=tmp_path / "cabinet" / "alpha-note.txt",
+            proposed_relative_path=Path("alpha-note.txt"),
+            details={},
+        )
+        _wired_callback(updater)(res)
+        assert not updater.dirty, status
+    updater.stop()
+
+
+def test_callback_swallows_updater_errors(tmp_path, monkeypatch):
+    from auto_file.core.executor import PipelineResult
+
+    updater = GraphifyUpdater(dest_root=tmp_path / "cabinet", server=None, state_dir=tmp_path)
+    monkeypatch.setattr(updater, "mark_dirty", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    res = PipelineResult(
+        status="moved",
+        original_path=tmp_path / "inbox" / "alpha-note.txt",
+        destination_path=tmp_path / "cabinet" / "alpha-note.txt",
+        proposed_relative_path=Path("alpha-note.txt"),
+        details={},
+    )
+    _wired_callback(updater)(res)  # must not raise into the filing path
+    updater.stop()
+
+
+def test_watch_command_wires_graph_updater_end_to_end(tmp_path, monkeypatch):
+    """watch() must create the updater and mark dirty on moved results.
+
+    Full wiring test: invokes the real watch() command with a stubbed
+    FolderWatcher, calls the on_processed callback watch() installed, and
+    asserts the dirty marker appears in the (patched) state dir.
+    """
+    from auto_file import cli as cli_mod
+    from auto_file.core import graphing as graphing_mod
+    from auto_file.core.executor import PipelineResult
+    from typer.testing import CliRunner
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setattr(graphing_mod, "DEFAULT_STATE_DIR", state_dir)
+
+    captured = {}
+
+    class FakeWatcher:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(cli_mod, "FolderWatcher", FakeWatcher)
+
+    real_sleep = cli_mod.time.sleep
+
+    def fake_sleep(_seconds):
+        # The watch loop sleeps forever; one tick is enough to verify wiring.
+        real_sleep(0.01)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_mod.time, "sleep", fake_sleep)
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    dest = tmp_path / "cabinet"
+    dest.mkdir()
+    cfg = tmp_path / "config.json"
+    cfg.write_text(
+        json.dumps({"inbox": str(inbox), "dest": str(dest), "llm_backend": "none"})
+    )
+    result = CliRunner().invoke(app, ["watch", str(inbox), "--config-file", str(cfg)])
+    assert result.exit_code == 0
+
+    callback = captured["on_processed"]
+    assert callback is not None
+
+    moved = PipelineResult(
+        status="moved",
+        original_path=inbox / "alpha-note.txt",
+        destination_path=dest / "alpha-note.txt",
+        proposed_relative_path=Path("alpha-note.txt"),
+        details={},
+    )
+    callback(moved)
+    assert (state_dir / "graph-dirty").exists()
+
+    # And a non-filing result must not dirty the graph.
+    (state_dir / "graph-dirty").unlink()
+    dup = PipelineResult(
+        status="duplicate_skipped",
+        original_path=inbox / "alpha-note.txt",
+        destination_path=dest / "alpha-note.txt",
+        proposed_relative_path=Path("alpha-note.txt"),
+        details={},
+    )
+    callback(dup)
+    assert not (state_dir / "graph-dirty").exists()
