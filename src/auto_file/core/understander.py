@@ -566,6 +566,7 @@ class LlamaServerManager:
         start_timeout: int = 900,
         ctx: int = 8192,
         ngl: int = 0,
+        parallel: int = 1,
     ) -> None:
         self.binary = str(Path(binary).expanduser())
         self.model = str(Path(model).expanduser())
@@ -581,6 +582,10 @@ class LlamaServerManager:
         # long-standing default); a CUDA build with enough free VRAM can set
         # 99 via the llm_ngl config key to offload all layers.
         self.ngl = int(ngl)
+        # llama.cpp defaults to 4 parallel slots, each with its own KV cache.
+        # Callers (understander and graph updater) send one request at a time,
+        # so default to a single slot: same throughput, ~4x less KV memory.
+        self.parallel = int(parallel)
         self.url = f"http://127.0.0.1:{self.port}"
         self._proc: subprocess.Popen | None = None
         self._idle_timer: threading.Timer | None = None
@@ -748,6 +753,7 @@ class LlamaServerManager:
                 "--port", str(self.port),
                 "--jinja",
                 "-ngl", str(self.ngl),
+                "--parallel", str(self.parallel),
             ]
             if self.mmproj:
                 cmd += ["--mmproj", self.mmproj]

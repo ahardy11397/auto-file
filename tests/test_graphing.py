@@ -585,3 +585,36 @@ def test_update_now_nonzero_exit_keeps_marker(tmp_path, monkeypatch):
     updater.mark_dirty()
     assert updater.update_now() is False
     assert updater.dirty
+
+
+def test_llama_server_manager_spawns_single_slot_by_default(tmp_path, monkeypatch):
+    """graphify sends one request at a time; extra llama.cpp slots waste KV memory."""
+    import subprocess as _subprocess
+
+    from auto_file.core.understander import LlamaServerManager
+
+    binary, model = _write_fake_llama_server(tmp_path)
+    mgr = LlamaServerManager(binary=str(binary), model=str(model), port=8098, idle_seconds=0)
+
+    seen = {}
+
+    class FakeProc:
+        pid = 424242
+        returncode = None
+        def poll(self):
+            return 0  # pretends the server exits immediately: spawn returns False fast
+
+    def fake_popen(cmd, **kwargs):
+        seen["cmd"] = cmd
+        return FakeProc()
+
+    monkeypatch.setattr("auto_file.core.understander.subprocess.Popen", fake_popen)
+    monkeypatch.setattr(mgr, "_healthy", lambda: False)
+    monkeypatch.setattr(mgr, "_pidfile_pid", lambda: None)
+    monkeypatch.setattr(mgr, "_write_pidfile", lambda pid: None)
+    monkeypatch.setattr(mgr, "_stop_locked", lambda: None)
+
+    mgr.ensure_running()
+    assert "--parallel" in seen["cmd"]
+    assert seen["cmd"][seen["cmd"].index("--parallel") + 1] == "1"
+    assert mgr.parallel == 1
