@@ -162,21 +162,21 @@
     "semantic_hash": ""
   },
   "src/auto_file/core/understander.py": {
-    "mtime": 1792618089.4266987,
-    "seen": 1792618119.8267124,
-    "ast_hash": "eaa027b90e43e3843b93fc40a330bab4",
+    "mtime": 1796067762.8054488,
+    "seen": 1796067797.7963605,
+    "ast_hash": "0b1138c40a51a9b47e4e68c8d5de9d19",
     "semantic_hash": ""
   },
   "tests/test_understander.py": {
-    "mtime": 1792618072.9813023,
-    "seen": 1792618119.8267612,
-    "ast_hash": "be2b0cb688cb75b859f1d8703ead711d",
+    "mtime": 1795828831.6484947,
+    "seen": 1795828883.7560735,
+    "ast_hash": "360df8a9cb366ab29f1004d6b2d4b579",
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1792618033.4002655,
-    "seen": 1792618119.8267732,
-    "ast_hash": "4d0e33aa09e30ac700e19bc282f016f8",
+    "mtime": 1795829338.1501663,
+    "seen": 1795829524.1257162,
+    "ast_hash": "7bf64fb4d252d9cca07c1ab2fcdb15a9",
     "semantic_hash": ""
   },
   "src/auto_file/core/executor.py": {
@@ -192,9 +192,9 @@
     "semantic_hash": ""
   },
   "src/auto_file/cli.py": {
-    "mtime": 1792617886.5327792,
-    "seen": 1792618001.4672065,
-    "ast_hash": "eddebeb96a6192f9f59e185dcef9f4da",
+    "mtime": 1795877901.7584376,
+    "seen": 1795881436.0849097,
+    "ast_hash": "034d7674d761b4d2d6fcab1e9e63283f",
     "semantic_hash": ""
   },
   "src/auto_file/config.py": {
@@ -243,6 +243,30 @@
     "mtime": 1792435347.9481182,
     "seen": 1792435806.0370812,
     "ast_hash": "92a650d61496b314bcabc98a5fa500be",
+    "semantic_hash": ""
+  },
+  "tests/test_graphing.py": {
+    "mtime": 1796067757.5243824,
+    "seen": 1796067797.7963817,
+    "ast_hash": "5bf969fd25c81b67d550cf75186f046c",
+    "semantic_hash": ""
+  },
+  "docs/superpowers/plans/2026-11-27-graphify-document-graph.md": {
+    "mtime": 1795828423.30325,
+    "seen": 1795828525.8795907,
+    "ast_hash": "a25d522a30eb4c09af9cf96ec3de6adb",
+    "semantic_hash": ""
+  },
+  "docs/superpowers/specs/2026-11-27-graphify-document-graph-design.md": {
+    "mtime": 1795828359.302307,
+    "seen": 1795828525.8795974,
+    "ast_hash": "0b8da4e6ceef9afb9f0818b4ae9a1fc5",
+    "semantic_hash": ""
+  },
+  "src/auto_file/core/graphing.py": {
+    "mtime": 1795828574.6315563,
+    "seen": 1795828605.9054217,
+    "ast_hash": "0085defb2a11e7a05e2b2e7cc8a037a0",
     "semantic_hash": ""
   }
 }
