@@ -562,6 +562,7 @@ def _graphify_updater_from_config(
     dest: Path | None = None,
     state_dir: Path | None = None,
     server: Any = _UNSET,
+    schedule: bool = True,
 ) -> GraphifyUpdater | None:
     """Build the document-graph updater from config, or None when disabled.
 
@@ -591,8 +592,10 @@ def _graphify_updater_from_config(
     )
     # Startup check: schedule a catch-up when the graph is missing, was left
     # dirty by a previous session, or the corpus has files newer than it
-    # (manual drops, Drive sync, undo) — not just the marker case.
-    updater.schedule_if_stale()
+    # (manual drops, Drive sync, undo) — not just the marker case. A read-only
+    # caller (graph status) opts out so inspecting state never mutates it.
+    if schedule:
+        updater.schedule_if_stale()
     return updater
 
 
@@ -638,7 +641,7 @@ def graph_status(
     ),
 ) -> None:
     """Show the document graph's dirty state and last update time."""
-    updater = _graphify_updater_from_config(config_file)
+    updater = _graphify_updater_from_config(config_file, schedule=False)
     if updater is None:
         console.print("Graphify disabled.")
         raise typer.Exit(code=0)

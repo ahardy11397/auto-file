@@ -830,3 +830,22 @@ def test_watch_loop_polls_the_graph_updater(tmp_path, monkeypatch):
     result = CliRunner().invoke(app, ["watch", str(inbox), "--config-file", str(cfg)])
     assert result.exit_code == 0, result.output
     assert polls, "the watch loop must periodically poll the graph updater"
+
+
+def test_graph_status_is_read_only(tmp_path, monkeypatch):
+    """Inspecting the graph must never create the dirty marker itself."""
+    from auto_file.core import graphing as graphing_mod
+    from typer.testing import CliRunner
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setattr(graphing_mod, "DEFAULT_STATE_DIR", state_dir)
+
+    dest = tmp_path / "cabinet"
+    dest.mkdir()  # no graph yet -> stale, but status must not touch anything
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"dest": str(dest)}))
+    result = CliRunner().invoke(app, ["graph", "status", "--config-file", str(cfg)])
+    assert result.exit_code == 0, result.output
+    assert not (state_dir / "graph-dirty").exists()
+    assert "not been built" in result.output.lower()
