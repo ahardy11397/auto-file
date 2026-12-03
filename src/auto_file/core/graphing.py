@@ -15,6 +15,7 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,9 @@ logger = logging.getLogger(__name__)
 
 DIRTY_MARKER_NAME = "graph-dirty"
 DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "auto-file"
+
+# Never descend into these while looking for corpus files newer than the graph.
+_IGNORED_DIRS = {"graphify-out", ".git", ".hg", ".svn", "node_modules", "__pycache__", ".opencode"}
 
 # Dummy key for the llama.cpp server (it ignores Authorization, but the
 # graphify openai backend raises when OPENAI_API_KEY is unset).
@@ -56,23 +60,33 @@ class GraphifyUpdater:
         server: LlamaServerManager | None,
         quiet_seconds: float = 600,
         state_dir: Path | None = None,
+        retry_seconds: float = 900,
+        rescan_seconds: float = 3600,
     ) -> None:
         self.dest_root = Path(dest_root)
         self.server = server
         self.quiet_seconds = float(quiet_seconds)
+        self.retry_seconds = float(retry_seconds)
+        self.rescan_seconds = float(rescan_seconds)
         self._state_dir = Path(state_dir) if state_dir else DEFAULT_STATE_DIR
         self._marker = self._state_dir / DIRTY_MARKER_NAME
         self._timer: threading.Timer | None = None
         self._update_lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._last_attempt = 0.0
+        self._last_deep_scan = 0.0
 
     # -- dirty tracking ------------------------------------------------------
+
+    @property
+    def graph_path(self) -> Path:
+        return self.dest_root / "graphify-out" / "graph.json"
 
     @property
     def dirty(self) -> bool:
         return self._marker.exists()
 
-    def mark_dirty(self) -> None:
+    def mark_dirty(self) -> bool:
         """Flag the graph stale and (re)start the quiet-period timer."""
         self._marker.parent.mkdir(parents=True, exist_ok=True)
         self._marker.touch()
@@ -81,10 +95,83 @@ class GraphifyUpdater:
         self._timer = threading.Timer(self.quiet_seconds, self._timer_fired)
         self._timer.daemon = True
         self._timer.start()
+        return True
 
     def _timer_fired(self) -> None:
+        self._timer = None
         self._thread = threading.Thread(target=self.update_now, daemon=True)
         self._thread.start()
+
+    # -- staleness detection -------------------------------------------------
+
+    def corpus_is_newer(self) -> bool:
+        """True when any corpus file was modified after graph.json was written.
+
+        Catches files added outside the watcher (manual drops, Drive sync,
+        undo/redo, a stale marker lost with the state dir). Walks the corpus
+        with scandir and stops at the first newer file; graphify's own output
+        tree is skipped so a fresh build never self-dirties.
+        """
+        try:
+            graph_mtime = self.graph_path.stat().st_mtime
+        except OSError:
+            return True
+        stack = [self.dest_root]
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if entry.name not in _IGNORED_DIRS:
+                                    stack.append(Path(entry.path))
+                            elif entry.is_file(follow_symlinks=False):
+                                if entry.stat(follow_symlinks=False).st_mtime > graph_mtime:
+                                    return True
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return False
+
+    def needs_update(self, deep: bool = True) -> bool:
+        """True when the graph is missing, known-dirty, or older than the corpus."""
+        if self.dirty:
+            return True
+        if not self.graph_path.is_file():
+            return True
+        if deep and self.corpus_is_newer():
+            return True
+        return False
+
+    def poll(self, deep: bool | None = None) -> bool:
+        """Cheap periodic check run by the watcher loop.
+
+        Schedules an update when the graph is stale (respecting a retry backoff
+        after a failed run) without ever stacking timers or racing a running
+        update. ``deep`` forces/forbids the full corpus mtime scan; ``None``
+        runs it at most every ``rescan_seconds``.
+        """
+        if self._update_lock.locked() or self._timer is not None:
+            return False
+        now = time.monotonic()
+        if self.dirty:
+            if now - self._last_attempt < self.retry_seconds:
+                return False
+            return self.mark_dirty()
+        if deep is None:
+            deep = now - self._last_deep_scan >= self.rescan_seconds
+        if not deep:
+            return False
+        self._last_deep_scan = now
+        if self.needs_update(deep=True):
+            return self.mark_dirty()
+        return False
+
+    def schedule_if_stale(self) -> bool:
+        """Startup hook: schedule a catch-up update when the graph is stale."""
+        return self.mark_dirty() if self.needs_update() else False
 
     def stop(self) -> None:
         """Cancel the pending timer. A running update is left alone."""
@@ -94,17 +181,26 @@ class GraphifyUpdater:
 
     # -- status ---------------------------------------------------------------
 
-    def status(self) -> dict[str, Any]:
-        graph_path = self.dest_root / "graphify-out" / "graph.json"
+    def status(self, deep: bool = False) -> dict[str, Any]:
         last_updated: str | None = None
-        if graph_path.is_file():
-            last_updated = datetime.fromtimestamp(graph_path.stat().st_mtime).isoformat(
+        if self.graph_path.is_file():
+            last_updated = datetime.fromtimestamp(self.graph_path.stat().st_mtime).isoformat(
                 timespec="seconds"
             )
+        reason: str | None = None
+        if self.dirty:
+            reason = "dirty marker set (files filed since the last update)"
+        elif not self.graph_path.is_file():
+            reason = "graph file missing"
+        elif deep and self.corpus_is_newer():
+            reason = "corpus has files newer than the graph"
         return {
             "dirty": self.dirty,
-            "graph_path": str(graph_path),
+            "graph_path": str(self.graph_path),
+            "graph_exists": self.graph_path.is_file(),
             "last_updated": last_updated,
+            "needs_update": reason is not None,
+            "reason": reason,
         }
 
     # -- the update itself -----------------------------------------------------
@@ -119,6 +215,7 @@ class GraphifyUpdater:
         if not self._update_lock.acquire(blocking=False):
             logger.info("Graph update already running; skipping")
             return False
+        self._last_attempt = time.monotonic()
         try:
             return self._run_update_once(force=force)
         except Exception:
@@ -144,6 +241,9 @@ class GraphifyUpdater:
             return False
 
         env = dict(os.environ)
+        # Hermes-style PYTHONPATH venvs break pydantic_core/openai inside the
+        # graphify tool venv ("openai package is required" on every chunk).
+        env.pop("PYTHONPATH", None)
         env["OPENAI_BASE_URL"] = f"{self.server.url}/v1"
         env["OPENAI_MODEL"] = LOCAL_MODEL_NAME
         env["OPENAI_API_KEY"] = LOCAL_API_KEY

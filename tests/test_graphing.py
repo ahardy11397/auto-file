@@ -71,6 +71,7 @@ def test_update_now_success_clears_marker_and_sets_env(tmp_path, monkeypatch):
         seen["env"] = env
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
+    monkeypatch.setenv("PYTHONPATH", "/tmp/hermes-venv")
     monkeypatch.setattr("auto_file.core.graphing.shutil.which", lambda name: "/usr/local/bin/graphify")
     monkeypatch.setattr("auto_file.core.graphing.subprocess.run", fake_run)
     (tmp_path / "graphify-out").mkdir()
@@ -81,6 +82,7 @@ def test_update_now_success_clears_marker_and_sets_env(tmp_path, monkeypatch):
     assert updater.update_now() is True
     assert not updater.dirty
     assert seen["cmd"] == ["/usr/local/bin/graphify", "extract", str(tmp_path), "--backend", "openai", "--max-concurrency", "1"]
+    assert "PYTHONPATH" not in seen["env"]  # would break graphify's own venv deps
     assert seen["env"]["OPENAI_BASE_URL"] == "http://127.0.0.1:8082/v1"
     assert seen["env"]["OPENAI_MODEL"] == "gemma"
     assert seen["env"]["OPENAI_API_KEY"] == "local"
@@ -618,3 +620,213 @@ def test_llama_server_manager_spawns_single_slot_by_default(tmp_path, monkeypatc
     assert "--parallel" in seen["cmd"]
     assert seen["cmd"][seen["cmd"].index("--parallel") + 1] == "1"
     assert mgr.parallel == 1
+
+
+# -- corpus staleness + periodic polling (2026-12-03) ------------------------
+
+
+def _make_graph(root: Path) -> None:
+    (root / "graphify-out").mkdir(parents=True, exist_ok=True)
+    (root / "graphify-out" / "graph.json").write_text("{}")
+
+
+def test_needs_update_true_when_graph_missing(tmp_path):
+    dest = tmp_path / "cabinet"
+    dest.mkdir()
+    updater = GraphifyUpdater(dest_root=dest, server=None, state_dir=tmp_path)
+    try:
+        assert updater.needs_update() is True
+    finally:
+        updater.stop()
+
+
+def test_needs_update_false_when_graph_is_at_least_as_new_as_corpus(tmp_path):
+    dest = tmp_path / "cabinet"
+    dest.mkdir()
+    (dest / "alpha-note.md").write_text("alpha")
+    _make_graph(dest)  # graph written after the doc
+    updater = GraphifyUpdater(dest_root=dest, server=None, state_dir=tmp_path)
+    try:
+        assert updater.needs_update() is False
+    finally:
+        updater.stop()
+
+
+def test_needs_update_true_when_a_file_is_newer_than_the_graph(tmp_path):
+    import os
+
+    dest = tmp_path / "cabinet"
+    dest.mkdir()
+    _make_graph(dest)
+    graph_mtime = (dest / "graphify-out" / "graph.json").stat().st_mtime
+    later = graph_mtime + 120
+    sub = dest / "People" / "Alpha"
+    sub.mkdir(parents=True)
+    doc = sub / "new-doc.md"
+    doc.write_text("alpha")
+    os.utime(doc, (later, later))
+    updater = GraphifyUpdater(dest_root=dest, server=None, state_dir=tmp_path)
+    try:
+        assert updater.needs_update() is True
+    finally:
+        updater.stop()
+
+
+def test_needs_update_ignores_files_inside_graphify_out(tmp_path):
+    import os
+
+    dest = tmp_path / "cabinet"
+    dest.mkdir()
+    _make_graph(dest)
+    graph_mtime = (dest / "graphify-out" / "graph.json").stat().st_mtime
+    later = graph_mtime + 120
+    cache = dest / "graphify-out" / "cache" / "semantic"
+    cache.mkdir(parents=True)
+    entry = cache / "abc.json"
+    entry.write_text("{}")
+    os.utime(entry, (later, later))
+    updater = GraphifyUpdater(dest_root=dest, server=None, state_dir=tmp_path)
+    try:
+        assert updater.needs_update() is False
+    finally:
+        updater.stop()
+
+
+def test_factory_schedules_update_when_graph_was_never_built(tmp_path):
+    from auto_file.cli import _graphify_updater_from_config
+
+    dest = tmp_path / "cabinet"
+    dest.mkdir()  # no graphify-out at all
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"dest": str(dest), "graphify_quiet_seconds": 3600}))
+    state = tmp_path / "state"
+    state.mkdir()
+    updater = _graphify_updater_from_config(cfg, dest, state_dir=state)
+    try:
+        assert updater is not None
+        assert updater.dirty  # catch-up scheduled because the graph is missing
+    finally:
+        updater.stop()
+
+
+def test_poll_marks_dirty_when_a_file_arrives_from_outside_the_watcher(tmp_path):
+    dest = tmp_path / "cabinet"
+    dest.mkdir()
+    _make_graph(dest)
+    updater = GraphifyUpdater(dest_root=dest, server=None, quiet_seconds=3600, state_dir=tmp_path)
+    try:
+        assert updater.poll(deep=True) is False
+        import os
+
+        graph_mtime = (dest / "graphify-out" / "graph.json").stat().st_mtime
+        doc = dest / "hand-dropped.md"
+        doc.write_text("alpha")
+        later = graph_mtime + 120
+        os.utime(doc, (later, later))
+        assert updater.poll(deep=True) is True
+        assert updater.dirty
+    finally:
+        updater.stop()
+
+
+def test_poll_does_not_stack_timers_while_an_update_is_pending(tmp_path):
+    dest = tmp_path / "cabinet"
+    dest.mkdir()
+    updater = GraphifyUpdater(dest_root=dest, server=None, quiet_seconds=3600, state_dir=tmp_path)
+    try:
+        assert updater.poll(deep=True) is True  # graph missing -> scheduled
+        assert updater.poll(deep=True) is False  # timer already pending
+    finally:
+        updater.stop()
+
+
+def test_poll_backs_off_after_a_failed_update(tmp_path):
+    dest = tmp_path / "cabinet"
+    dest.mkdir()
+    _make_graph(dest)
+    updater = GraphifyUpdater(
+        dest_root=dest, server=None, quiet_seconds=3600, state_dir=tmp_path, retry_seconds=60
+    )
+    try:
+        updater.mark_dirty()
+        updater.stop()  # the quiet timer already fired and consumed itself
+        assert updater.update_now() is False  # no server -> failed attempt
+        assert updater.dirty
+        assert updater.poll(deep=False) is False  # inside backoff window
+        updater.retry_seconds = 0
+        assert updater.poll(deep=False) is True  # backoff elapsed -> rescheduled
+    finally:
+        updater.stop()
+
+
+def test_sort_marks_graph_dirty_after_a_moved_file(tmp_path, monkeypatch):
+    from auto_file.core import graphing as graphing_mod
+    from typer.testing import CliRunner
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setattr(graphing_mod, "DEFAULT_STATE_DIR", state_dir)
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    dest = tmp_path / "cabinet"
+    dest.mkdir()
+    (inbox / "alpha-note.txt").write_text(
+        "Property tax assessment notice for parcel 114-22-008. Amount due 2,410 dollars by "
+        "January 31. Alpha County Treasurer. Payment options include online and mail with "
+        "the enclosed stub; penalties apply after the due date. " * 2
+    )
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"inbox": str(inbox), "dest": str(dest), "llm_backend": "none"}))
+    result = CliRunner().invoke(app, ["sort", str(inbox), "--config-file", str(cfg)])
+    assert result.exit_code == 0, result.output
+
+    moved = [p for p in dest.rglob("*") if p.is_file()]
+    assert moved, "sort must have filed the test document"
+    assert (state_dir / "graph-dirty").exists()
+
+
+def test_watch_loop_polls_the_graph_updater(tmp_path, monkeypatch):
+    from auto_file import cli as cli_mod
+    from auto_file.core import graphing as graphing_mod
+    from typer.testing import CliRunner
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setattr(graphing_mod, "DEFAULT_STATE_DIR", state_dir)
+
+    class FakeWatcher:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(cli_mod, "FolderWatcher", FakeWatcher)
+
+    polls = []
+    monkeypatch.setattr(
+        graphing_mod.GraphifyUpdater, "poll", lambda self, deep=None: polls.append(deep) or False
+    )
+
+    ticks = {"n": 0}
+
+    def fake_sleep(_seconds):
+        ticks["n"] += 1
+        if ticks["n"] >= 3:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_mod.time, "sleep", fake_sleep)
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    dest = tmp_path / "cabinet"
+    dest.mkdir()
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"inbox": str(inbox), "dest": str(dest), "llm_backend": "none"}))
+    result = CliRunner().invoke(app, ["watch", str(inbox), "--config-file", str(cfg)])
+    assert result.exit_code == 0, result.output
+    assert polls, "the watch loop must periodically poll the graph updater"

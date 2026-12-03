@@ -267,6 +267,17 @@ def sort(
         # Never leave a model server running after a one-shot command.
         executor.shutdown()
 
+    # A one-shot sort files documents exactly like the watcher does, so it
+    # marks the graph stale as well. The update is NOT run inline: the marker
+    # persists until the watcher (or the next command) picks it up.
+    if not dry_run and any(status_dirties_graph(res.status) for res in results):
+        updater = _graphify_updater_from_config(config_file, target_dest)
+        if updater is not None:
+            try:
+                updater.mark_dirty()
+            finally:
+                updater.stop()
+
     table = Table(
         title="Auto-File Organization Summary" if not dry_run else "Auto-File Organization Preview",
         show_header=True,
@@ -578,9 +589,10 @@ def _graphify_updater_from_config(
         quiet_seconds=float(get_config_value("graphify_quiet_seconds", 600, config_file)),
         state_dir=state_dir,
     )
-    if updater.dirty:
-        # Leftover marker from a previous session: schedule the catch-up.
-        updater.mark_dirty()
+    # Startup check: schedule a catch-up when the graph is missing, was left
+    # dirty by a previous session, or the corpus has files newer than it
+    # (manual drops, Drive sync, undo) — not just the marker case.
+    updater.schedule_if_stale()
     return updater
 
 
@@ -631,12 +643,16 @@ def graph_status(
         console.print("Graphify disabled.")
         raise typer.Exit(code=0)
 
-    info = updater.status()
+    info = updater.status(deep=True)
     state = "[yellow]dirty (pending update)[/yellow]" if info["dirty"] else "[green]clean[/green]"
     console.print(f"Document graph: {state}")
     console.print(f"Graph file: {info['graph_path']}")
+    if not info["graph_exists"]:
+        console.print("[yellow]Graph has not been built yet.[/yellow]")
     last = info["last_updated"] or "never"
     console.print(f"Last updated: {last}")
+    if info["reason"] and not info["dirty"]:
+        console.print(f"[yellow]Needs update:[/yellow] {info['reason']}")
     updater.stop()
 
 
@@ -901,6 +917,14 @@ def watch(
     try:
         while True:
             time.sleep(0.5)
+            # Cheap periodic staleness poll: picks up files that arrived
+            # outside the watcher (Drive sync, manual drops) and retries a
+            # failed update after its backoff. Never blocks filing.
+            if graph_updater is not None:
+                try:
+                    graph_updater.poll()
+                except Exception:
+                    logger.warning("Graph staleness poll failed", exc_info=True)
     except KeyboardInterrupt:
         console.print("\n[yellow]Stopping watcher daemon...[/yellow]")
     finally:

@@ -214,7 +214,12 @@ Gemma server the sorter uses — nothing ever leaves the machine.
 - The watcher marks the graph dirty after each successful filing; about ten
   minutes after the last filing goes quiet, an update runs in the background
   covering everything filed since the last one. Failures are logged and
-  retried on the next trigger — filing itself is never affected.
+  retried after a backoff — filing itself is never affected.
+- The graph is checked for staleness automatically: on every start (`watch`,
+  `sort`, `graph update`) and once an hour from the running watcher. A graph
+  that is missing, marked dirty, or older than the newest corpus file (manual
+  drops, Drive sync, undo) is rebuilt incrementally — only new or changed
+  documents are sent to the model.
 - Ask the graph questions from the destination root:
 
 ```bash
@@ -225,7 +230,14 @@ graphify explain "Alpha Lease"
 
 - Configuration (config.json): `graphify_enabled` (default `true`),
   `graphify_quiet_seconds` (default `600`).
-- Requires the `graphify` CLI on PATH (uv tool install graphifyy).
+- Requires the `graphify` CLI on PATH (uv tool install graphifyy). Service
+  units need that path declared explicitly — systemd's default PATH does not
+  include `~/.local/bin`.
+- The first full build of a large cabinet is the expensive part (hours even on
+  GPU). It can be run once with a cloud backend such as
+  `graphify extract <dest> --backend <provider>` and is then maintained
+  locally: the per-file semantic cache means a later local run only processes
+  what the cloud run left out.
 
 ## Development & Testing
 

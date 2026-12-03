@@ -125,3 +125,40 @@ instead of hunting through folders.
   `auto-file sort` should NOT trigger a graph update inline — it leaves the
   dirty marker for the watcher/next command).
 - Subprocess timeout and log handling details.
+
+## Amendment 2026-12-03 — automatic staleness checks
+
+Aaron asked for two things after the first graph attempt stalled:
+
+1. A complete graph of the cabinet as it stands, built once with FREE
+   OpenRouter models (initial seed only; the graph is maintained locally
+   afterwards). Run as a transient unit `graph-init-or` using the existing
+   per-file semantic cache — no `GRAPHIFY_FORCE`, which would re-extract all
+   14.7K files and never compound progress (the cause of the earlier restart
+   loop).
+2. auto-file must check whether the graph needs updating whenever it runs,
+   not only when a filing happens.
+
+Implemented in `GraphifyUpdater`:
+
+- `corpus_is_newer()` — scandir walk of the destination, skipping
+  `graphify-out/` and VCS/build dirs, comparing mtimes against `graph.json`.
+  Catches files added outside the watcher (Drive sync, manual drops, undo).
+- `needs_update()` — dirty marker, missing graph, or corpus newer than graph.
+- `schedule_if_stale()` — called by the factory on every start (`watch`,
+  `sort`, `graph update`, `graph status`), so a missing or stale graph
+  schedules its own catch-up.
+- `poll()` — called once per watcher-loop tick (0.5 s) but only does stat
+  work; it deep-scans at most once per `rescan_seconds` (3600) and refuses to
+  stack timers or race a running update. After a failed update it waits
+  `retry_seconds` (900) before retrying, so a dead llama-server cannot turn
+  into a tight retry loop.
+- `sort` marks the graph dirty when it filed anything (a one-shot sort is a
+  run too); the marker is picked up by the watcher or the next command.
+- `update_now` drops `PYTHONPATH` from the subprocess env: Hermes-style
+  PYTHONPATH venvs break graphify's own pydantic/openai imports.
+- Deployment: the systemd user unit now declares
+  `Environment=PATH=...:~/.local/bin:...` because systemd's default PATH does
+  not include it, which made every update fail with "graphify CLI not found".
+
+Non-goal unchanged: the watcher never runs an update inline with filing.
