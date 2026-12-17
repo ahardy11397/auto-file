@@ -741,7 +741,7 @@ class LlamaServerManager:
             if orphan is not None:
                 self._kill_stale_orphan()
 
-            self._stop_locked()
+            self._stop_locked(force=True)  # cold spawn: clear any stale server
 
             env = dict(os.environ)
             build_bin = Path(self.binary).resolve().parent
@@ -830,7 +830,17 @@ class LlamaServerManager:
                 logger.info("llama-server idle for %ss; shutting down", self.idle_seconds)
                 self._stop_locked()
 
-    def _stop_locked(self) -> None:
+    def _stop_locked(self, force: bool = False) -> None:
+        """Stop the server.
+
+        ``force`` also kills an ADOPTED server (one this manager instance
+        never spawned but can prove is ours via the per-port pidfile). The
+        idle timer must never pass force: a second manager context sharing
+        this port's pidfile — a manual ``graph update`` beside the watcher,
+        or another agent — would otherwise SIGTERM a server that context is
+        actively using. Lifecycle owners (cold spawn, explicit shutdown)
+        pass force and keep the cleanup semantics.
+        """
         if self._idle_timer is not None:
             self._idle_timer.cancel()
             self._idle_timer = None
@@ -842,7 +852,7 @@ class LlamaServerManager:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        if proc is None and pid is not None:
+        if proc is None and force and pid is not None:
             # Spawned by a previous manager instance that died before cleanup.
             # _pidfile_pid only returns a process we can prove we started.
             try:
@@ -855,10 +865,32 @@ class LlamaServerManager:
         self._clear_pidfile()
         self._set_available(False, "server stopped")
 
-    def shutdown(self) -> None:
-        """Stop the server. Safe to call more than once."""
+    def managed_server_pid(self) -> tuple[int, bool]:
+        """The (pid, alive) of the server this manager would use, if any.
+
+        The pid is the one we spawned or, failing that, the one the per-port
+        pidfile tracks (which we could kill and replace). Callers use the
+        alive flag to tell 'the server died mid-run' (infrastructure
+        failure) apart from 'the model refused the content' — the failure
+        ledger must not treat the first as evidence about the second.
+        """
         with self._lock:
-            self._stop_locked()
+            if self._proc is not None:
+                return self._proc.pid, self._proc.poll() is None
+            pid = self._pidfile_pid()
+            if pid is not None:
+                return pid, True  # _pidfile_pid already checked liveness
+            return 0, False
+
+    def shutdown(self) -> None:
+        """Stop the server. Safe to call more than once.
+
+        force=True: explicit lifecycle (watch exit) — an adopted server goes
+        down with us ("never leave a model server running"). The idle timer
+        calls _stop_locked WITHOUT force and spares adopted servers.
+        """
+        with self._lock:
+            self._stop_locked(force=True)
 
     def _atexit_shutdown(self) -> None:
         """Process-exit cleanup: only a server we spawned is ours to kill.

@@ -220,11 +220,12 @@ Gemma server the sorter uses — nothing ever leaves the machine.
   100 MB+ PDFs) can never produce graph nodes. To keep them from being
   re-attempted forever, updates pass `--exclude` patterns to graphify
   (default: `*.xml`), and after three consecutive failed update runs the
-  watcher stops re-trying on its own — a new filing or `auto-file graph
-  update` re-arms it. Files that failed extraction across consecutive failed
-  runs are escalated to exact-path excludes and logged in
-  `~/.local/state/auto-file/graph-failures.json`; remove entries there to
-  retry them.
+  watcher stops re-trying on its own — a new filing, a daemon restart, or
+  `auto-file graph update` re-arms one attempt each. Files that failed
+  extraction across consecutive failed runs are escalated to exact-path
+  excludes and logged in `~/.local/state/auto-file/graph-failures.json`
+  (one file per configured cabinet); remove entries there to retry them,
+  and check `auto-file graph status` for the current failure count.
 - The graph is checked for staleness automatically: on every start (`watch`,
   `sort`, `graph update`) and once an hour from the running watcher. A graph
   that is missing, marked dirty, or older than the newest corpus file (manual

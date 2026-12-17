@@ -587,15 +587,27 @@ def _graphify_updater_from_config(
     if server is _UNSET:
         llm = _llm_settings(config_file)
         server = LlamaServerManager(**llm["server"]) if llm["server"] else None
+    raw_excludes = get_config_value("graphify_excludes", None, config_file)
+    if raw_excludes is None:
+        excludes = list(DEFAULT_EXCLUDES)
+    elif isinstance(raw_excludes, list) and all(isinstance(x, str) for x in raw_excludes):
+        excludes = [str(x) for x in raw_excludes]
+    else:
+        # A string value would explode per-character under list() — "*.xml"
+        # becoming five excludes including bare "*", which matches everything
+        # and silently empties the corpus. Fall back to defaults and say so.
+        logger.warning(
+            "graphify_excludes must be a list of strings (e.g. [\"*.xml\"]); got %r — "
+            "using the default %s",
+            raw_excludes,
+            list(DEFAULT_EXCLUDES),
+        )
+        excludes = list(DEFAULT_EXCLUDES)
     updater = GraphifyUpdater(
         dest_root=resolved_dest,
         server=server,
         quiet_seconds=float(get_config_value("graphify_quiet_seconds", 600, config_file)),
-        excludes=list(
-            get_config_value("graphify_excludes", None, config_file)
-            if get_config_value("graphify_excludes", None, config_file) is not None
-            else DEFAULT_EXCLUDES
-        ),
+        excludes=excludes,
         state_dir=state_dir,
     )
     # Startup check: schedule a catch-up when the graph is missing, was left
@@ -662,6 +674,18 @@ def graph_status(
         console.print("[yellow]Graph has not been built yet.[/yellow]")
     last = info["last_updated"] or "never"
     console.print(f"Last updated: {last}")
+    if info.get("consecutive_failures"):
+        console.print(
+            f"[yellow]Consecutive failed updates:[/yellow] {info['consecutive_failures']}"
+            + (" — automatic retries are capped; file a document or run `auto-file graph update` to retry"
+               if info["consecutive_failures"] >= updater.max_consecutive_failures
+               else "")
+        )
+    if info.get("excluded_files"):
+        console.print(
+            f"[yellow]Unextractable files excluded:[/yellow] {info['excluded_files']}"
+            " (ledger: ~/.local/state/auto-file/graph-failures-*.json)"
+        )
     if info["reason"] and not info["dirty"]:
         console.print(f"[yellow]Needs update:[/yellow] {info['reason']}")
     updater.stop()

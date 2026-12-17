@@ -622,7 +622,7 @@ def test_llama_server_manager_spawns_single_slot_by_default(tmp_path, monkeypatc
     monkeypatch.setattr(mgr, "_healthy", lambda: False)
     monkeypatch.setattr(mgr, "_pidfile_pid", lambda: None)
     monkeypatch.setattr(mgr, "_write_pidfile", lambda pid: None)
-    monkeypatch.setattr(mgr, "_stop_locked", lambda: None)
+    monkeypatch.setattr(mgr, "_stop_locked", lambda force=False: None)
 
     mgr.ensure_running()
     assert "-c" in seen["cmd"]
@@ -1123,6 +1123,10 @@ def _stamped_manifest(dest: Path, stamped: list[str]) -> None:
     (out / "manifest.json").write_text(json.dumps(rows))
 
 
+def _ledger_json(state_dir: Path) -> dict:
+    return json.loads(next(state_dir.glob("graph-failures-*.json")).read_text())
+
+
 def test_escalates_repeatedly_failing_files(tmp_path, monkeypatch):
     dest = tmp_path / "cabinet"
     _make_graph(dest)
@@ -1131,8 +1135,6 @@ def test_escalates_repeatedly_failing_files(tmp_path, monkeypatch):
     (people / "stamped.md").write_text("ok")
     (people / "doomed.md").write_text("long transcript")
     (people / "sms-export.xml").write_text("<sms/>")
-    fresh = people / "fresh.md"
-    fresh.write_text("arrived mid-run")
     _stamped_manifest(dest, ["People/stamped.md"])
 
     class FakeServer:
@@ -1150,12 +1152,6 @@ def test_escalates_repeatedly_failing_files(tmp_path, monkeypatch):
     monkeypatch.setattr("auto_file.core.graphing.shutil.which", lambda name: "/usr/local/bin/graphify")
     monkeypatch.setattr("auto_file.core.graphing.subprocess.run", fake_run)
 
-    import os
-    import time as _time
-
-    future = _time.time() + 120
-    os.utime(fresh, (future, future))
-
     updater = GraphifyUpdater(
         dest_root=dest,
         server=FakeServer(),
@@ -1169,7 +1165,7 @@ def test_escalates_repeatedly_failing_files(tmp_path, monkeypatch):
         updater.stop()
         updater.update_now()  # failure 1: snapshot unstamped files
         updater.update_now()  # failure 2 == cap: doomed.md failed in both runs -> escalate
-        ledger = json.loads((tmp_path / "graph-failures.json").read_text())
+        ledger = _ledger_json(tmp_path)
         assert ledger["escalated"] == ["People/doomed.md"]
         assert ledger["consecutive_failures"] == 2
         updater.update_now()  # run 3 passes the escalated path as an exact exclude
@@ -1179,6 +1175,64 @@ def test_escalates_repeatedly_failing_files(tmp_path, monkeypatch):
         assert "People/sms-export.xml" not in ledger["escalated"]
     finally:
         updater.stop()
+
+
+def test_escalated_excludes_persist_across_restart(tmp_path, monkeypatch):
+    """The ledger survives the watcher: a fresh updater restores counter + excludes."""
+    dest = tmp_path / "cabinet"
+    _make_graph(dest)
+    (dest / "doomed.md").write_text("x")
+    _stamped_manifest(dest, ["stamped.md"])
+
+    class FakeServer:
+        url = "http://127.0.0.1:8082"
+        def ensure_running(self): return True
+        def begin_request(self): pass
+        def end_request(self): pass
+
+    monkeypatch.setattr("auto_file.core.graphing.shutil.which", lambda name: "/usr/local/bin/graphify")
+    monkeypatch.setattr(
+        "auto_file.core.graphing.subprocess.run",
+        lambda cmd, env=None, **kw: _failed_run(1),
+    )
+    updater = GraphifyUpdater(
+        dest_root=dest,
+        server=FakeServer(),
+        state_dir=tmp_path,
+        max_consecutive_failures=2,
+        retry_seconds=0,
+    )
+    updater.mark_dirty()
+    updater.stop()
+    updater.update_now()  # failure 1: snapshot only, no baseline to corroborate
+    assert updater._escalated == []
+    updater.update_now()  # failure 2 == cap: doomed.md failed in both runs
+    assert updater._escalated == ["doomed.md"]
+
+    reloaded = GraphifyUpdater(
+        dest_root=dest,
+        server=FakeServer(),
+        state_dir=tmp_path,
+        max_consecutive_failures=2,
+        retry_seconds=0,
+    )
+    try:
+        assert reloaded.consecutive_failures == 2
+        assert reloaded._escalated == ["doomed.md"]
+        # and the reloaded exclusion list is passed on the next run
+        seen = {}
+
+        def capture_run(cmd, env=None, **kw):
+            seen["cmd"] = cmd
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        monkeypatch.setattr("auto_file.core.graphing.subprocess.run", capture_run)
+        reloaded.mark_dirty()
+        reloaded.stop()
+        reloaded.update_now()
+        assert "doomed.md" in seen["cmd"]
+    finally:
+        reloaded.stop()
 
 
 def test_escalation_requires_a_dispatch_signal_and_manifest(tmp_path, monkeypatch):
@@ -1211,7 +1265,312 @@ def test_escalation_requires_a_dispatch_signal_and_manifest(tmp_path, monkeypatc
         updater.mark_dirty()
         updater.stop()
         updater.update_now()  # at the cap, but no manifest + no dispatch signal
-        ledger = json.loads((tmp_path / "graph-failures.json").read_text())
+        ledger = _ledger_json(tmp_path)
         assert ledger["escalated"] == []
+    finally:
+        updater.stop()
+
+
+# -- hardening from the scoped security audit (commit 04013b4) ---------------
+
+
+def test_midrun_filing_is_not_escalated_off_one_failed_run(tmp_path, monkeypatch):
+    """A file that arrived during failed run 1 must not enter run 1's snapshot.
+
+    Regression for the audit's F1: _record_failure used the record time as the
+    mtime cutoff, which excluded nothing and let documents that were never
+    attempted by run 1 enter its unstamped snapshot — and, via a shared
+    mid-run window, into the permanent escalation list.
+    """
+    dest = tmp_path / "cabinet"
+    _make_graph(dest)
+    people = dest / "People"
+    people.mkdir(parents=True)
+    (people / "stamped.md").write_text("ok")
+    (people / "doomed.md").write_text("doomed")
+    _stamped_manifest(dest, ["People/stamped.md"])
+
+    class FakeServer:
+        url = "http://127.0.0.1:8082"
+        def ensure_running(self): return True
+        def begin_request(self): pass
+        def end_request(self): pass
+
+    run_starts: list[float] = []
+
+    def fake_run(cmd, env=None, **kwargs):
+        # A document lands on disk while this run is executing (the watcher
+        # files continuously): mtime is 'now', i.e. after the attempt start
+        # the updater recorded just before subprocess.run.
+        if len(run_starts) == 1:
+            midrun.write_text("arrived mid-run")
+        run_starts.append(time.time())
+        return _failed_run(1)
+
+    monkeypatch.setattr("auto_file.core.graphing.shutil.which", lambda name: "/usr/local/bin/graphify")
+    monkeypatch.setattr("auto_file.core.graphing.subprocess.run", fake_run)
+
+    import os
+
+    updater = GraphifyUpdater(
+        dest_root=dest,
+        server=FakeServer(),
+        state_dir=tmp_path,
+        excludes=[],
+        max_consecutive_failures=2,
+        retry_seconds=0,
+    )
+    try:
+        updater.mark_dirty()
+        updater.stop()
+        midrun = people / "midrun.md"  # does not exist yet — arrives mid-run
+        # ...and one that arrived before run 1 started (genuinely attempted)
+        doomed_mtime = time.time() - 60
+        os.utime(people / "doomed.md", (doomed_mtime, doomed_mtime))
+
+        updater.update_now()  # failed run 1
+        ledger = _ledger_json(tmp_path)
+        assert "People/midrun.md" not in ledger["last_unstamped"]
+        assert "People/doomed.md" in ledger["last_unstamped"]
+
+        updater.update_now()  # failed run 2 == cap: escalate the two-run intersection
+        assert updater._escalated == ["People/doomed.md"]  # midrun never escalated
+    finally:
+        updater.stop()
+
+
+def test_escalated_paths_are_gitignore_escaped(tmp_path):
+    """Corpus filenames must not become gitignore syntax (# comment, ! negate, globs)."""
+    escape = GraphifyUpdater._gitignore_escape
+    assert escape("#notes.md") == "\\#notes.md"  # leading # parses as a comment
+    assert escape("!important.md") == "\\!important.md"  # leading ! re-includes
+    assert escape("People/#weird !name [x]*.md") == "People/#weird !name \\[x]\\*.md"
+    escaped = escape("a*b?c[d].md")
+    for seq in ("\\*", "\\?", "\\["):
+        assert seq in escaped
+    assert escape("People/plain.md") == "People/plain.md"
+
+
+def test_corrupt_ledger_never_crashes_startup(tmp_path):
+    """Every hostile ledger variant must fall back to clean state (audit F3)."""
+    import os
+
+    state = tmp_path / "state"
+    state.mkdir()
+    bad_payloads = [
+        "not json at all",
+        "[]",
+        '{"consecutive_failures": {}}',
+        '{"consecutive_failures": "abc"}',
+        '{"consecutive_failures": 1e999}',  # JSON Infinity -> OverflowError
+        '{"consecutive_failures": null, "escalated": 5, "last_unstamped": true}',
+    ]
+    for payload in bad_payloads:
+        (state / "graph-failures.json").write_text(payload)
+        updater = GraphifyUpdater(dest_root=tmp_path, server=None, state_dir=state)
+        try:
+            assert updater.consecutive_failures == 0
+            assert updater._escalated == []
+        finally:
+            updater.stop()
+    (state / "graph-failures.json").unlink()
+    # and a missing state dir entirely must also be fine
+    updater = GraphifyUpdater(dest_root=tmp_path, server=None, state_dir=state / "deep" / "nested")
+    updater.stop()
+
+
+def test_ledger_is_private_and_written_atomically(tmp_path, monkeypatch):
+    """The ledger inventories document names: 0600 file, 0700 state dir (audit F4)."""
+    import os
+    import stat as stat_mod
+
+    class FakeServer:
+        url = "http://127.0.0.1:8082"
+        def ensure_running(self): return True
+        def begin_request(self): pass
+        def end_request(self): pass
+
+    monkeypatch.setattr("auto_file.core.graphing.shutil.which", lambda name: "/usr/local/bin/graphify")
+    monkeypatch.setattr(
+        "auto_file.core.graphing.subprocess.run",
+        lambda cmd, env=None, **kw: _failed_run(0),
+    )
+    state = tmp_path / "state"
+    updater = GraphifyUpdater(dest_root=tmp_path, server=FakeServer(), state_dir=state)
+    updater.mark_dirty()
+    updater.stop()
+    updater.update_now()
+    ledger = next(p for p in state.iterdir() if p.name.startswith("graph-failures"))
+    assert stat_mod.S_IMODE(os.stat(ledger).st_mode) == 0o600
+    assert stat_mod.S_IMODE(os.stat(state).st_mode) == 0o700
+    # no temp files left behind
+    assert not list(state.glob("*.tmp*"))
+
+
+def test_escalation_respects_a_global_cap(tmp_path, monkeypatch):
+    """Escalation must stop at a global cap so argv can never outgrow ARG_MAX (audit F5)."""
+    from auto_file.core import graphing as graphing_mod
+
+    monkeypatch.setattr(graphing_mod, "MAX_ESCALATION_BATCH", 3)
+    monkeypatch.setattr(graphing_mod, "MAX_ESCALATED_TOTAL", 7)
+    dest = tmp_path / "cabinet"
+    _make_graph(dest)
+    (dest / "d1.md").write_text("x")
+    _stamped_manifest(dest, ["d1.md"])  # manifest exists; d1 stamped
+
+    class FakeServer:
+        url = "http://127.0.0.1:8082"
+        def ensure_running(self): return True
+        def begin_request(self): pass
+        def end_request(self): pass
+
+    monkeypatch.setattr("auto_file.core.graphing.shutil.which", lambda name: "/usr/local/bin/graphify")
+    monkeypatch.setattr(
+        "auto_file.core.graphing.subprocess.run",
+        lambda cmd, env=None, **kw: _failed_run(4),
+    )
+    updater = GraphifyUpdater(
+        dest_root=dest,
+        server=FakeServer(),
+        state_dir=tmp_path,
+        excludes=[],
+        max_consecutive_failures=1,
+        retry_seconds=0,
+    )
+    try:
+        for i in range(1, 12):
+            (dest / f"doomed{i}.md").write_text("x")
+        updater.mark_dirty()
+        updater.stop()
+        for _ in range(6):
+            updater.update_now()
+        assert len(updater._escalated) <= 7
+    finally:
+        updater.stop()
+
+
+def test_graphify_excludes_string_config_falls_back_to_default(tmp_path, caplog):
+    """A string instead of a list must fall back to defaults, not per-char excludes (audit F6)."""
+    from auto_file.cli import _graphify_updater_from_config
+
+    dest = tmp_path / "cabinet"
+    dest.mkdir()
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"dest": str(dest), "graphify_excludes": "*.xml"}))
+    updater = _graphify_updater_from_config(cfg, dest, schedule=False)
+    try:
+        assert updater is not None
+        assert updater.excludes == ["*.xml"]
+    finally:
+        updater.stop()
+
+
+def test_ledger_is_scoped_per_dest_root(tmp_path):
+    """Two cabinets sharing a state dir must not apply each other's excludes (audit F8)."""
+    updater_a = GraphifyUpdater(dest_root=tmp_path / "a", server=None, state_dir=tmp_path / "state")
+    updater_b = GraphifyUpdater(dest_root=tmp_path / "b", server=None, state_dir=tmp_path / "state")
+    try:
+        assert updater_a._ledger_path != updater_b._ledger_path
+    finally:
+        updater_a.stop()
+        updater_b.stop()
+
+
+def test_idle_shutdown_spares_an_adopted_server(tmp_path):
+    """The idle timer must never kill a server another manager context is using.
+
+    Regression: _stop_locked's adopted-server branch (proc is None, pid from
+    the per-port pidfile) fired from the idle timer, so a second manager
+    instance sharing the port's pidfile SIGTERM'd a server mid-graph-update.
+    """
+    binary, model = _write_fake_llama_server(tmp_path)
+    proc = subprocess.Popen([str(binary), "-m", str(model), "--port", "8099"])
+    try:
+        mgr = LlamaServerManager(binary=str(binary), model=str(model), port=8099, idle_seconds=0)
+        mgr._pidfile.parent.mkdir(parents=True, exist_ok=True)
+        mgr._pidfile.write_text(str(proc.pid))
+        assert mgr._pidfile_pid() is not None  # adopted: we can prove we "own" it
+        mgr._proc = None
+        mgr._idle_shutdown()  # in_flight == 0, "healthy" (no /health on the fake)
+        assert proc.poll() is None  # the adopted server must survive
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+        mgr._clear_pidfile()
+
+
+def test_ensure_running_cold_path_still_kills_orphan(tmp_path, monkeypatch):
+    """The orphan kill stays available where it is needed: before a cold spawn."""
+    binary, model = _write_fake_llama_server(tmp_path)
+    proc = subprocess.Popen([str(binary), "-m", str(model), "--port", "8100"])
+    try:
+        mgr = LlamaServerManager(
+            binary=str(binary), model=str(model), port=8100, idle_seconds=0, start_timeout=2
+        )
+        mgr._pidfile.parent.mkdir(parents=True, exist_ok=True)
+        mgr._pidfile.write_text(str(proc.pid))
+        mgr._proc = None
+        monkeypatch.setattr(mgr, "_healthy", lambda: False)
+        # ensure_running: orphan kill, then spawn — the spawn path fails fast on
+        # the fake server exiting immediately; either way the orphan is gone.
+        mgr.ensure_running()
+        assert proc.wait(timeout=10) is not None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        mgr._clear_pidfile()
+
+
+def test_server_death_during_run_blocks_escalation(tmp_path, monkeypatch):
+    """A mid-run server death is infrastructure, not content failure: the update
+    must count the failure but never escalate files to permanent excludes."""
+    from auto_file.core import graphing as graphing_mod
+
+    dest = tmp_path / "cabinet"
+    _make_graph(dest)
+    (dest / "maybe-good.md").write_text("x")
+    _stamped_manifest(dest, ["stamped.md"])
+
+    class DyingServer:
+        url = "http://127.0.0.1:8082"
+        def __init__(self):
+            self.alive = True
+        def ensure_running(self): return True
+        def begin_request(self): pass
+        def end_request(self): pass
+        def managed_server_pid(self):
+            return (424242, self.alive)
+
+    server = DyingServer()
+    monkeypatch.setattr("auto_file.core.graphing.shutil.which", lambda name: "/usr/local/bin/graphify")
+
+    state: dict[str, bool] = {"run": False}
+
+    def fake_run(cmd, env=None, **kw):
+        if state["run"]:
+            server.alive = False  # the server dies during the FIRST update
+        state["run"] = True
+        return _failed_run(2)
+
+    monkeypatch.setattr("auto_file.core.graphing.subprocess.run", fake_run)
+    updater = GraphifyUpdater(
+        dest_root=dest,
+        server=server,
+        state_dir=tmp_path,
+        excludes=[],
+        max_consecutive_failures=2,
+        retry_seconds=0,
+    )
+    try:
+        updater.mark_dirty()
+        updater.stop()
+        updater.update_now()  # server died mid-run: failure counted...
+        assert updater.consecutive_failures == 1
+        updater.update_now()  # ...at the cap, but no escalation (infrastructure)
+        assert updater._escalated == []
+        ledger = _ledger_json(tmp_path)
+        assert ledger["escalated"] == []
+        assert ledger["consecutive_failures"] == 2
     finally:
         updater.stop()

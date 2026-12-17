@@ -11,6 +11,7 @@ nothing here may ever break filing.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import logging
 import os
@@ -31,16 +32,18 @@ DIRTY_MARKER_NAME = "graph-dirty"
 DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "auto-file"
 
 # Never descend into these while looking for corpus files newer than the graph.
-_IGNORED_DIRS = {"graphify-out", ".git", ".hg", ".svn", "node_modules", "__pycache__", ".opencode", "converted"}
+_IGNORED_DIRS = {"graphify-out", ".git", ".hg", ".svn", "node_modules", "__pycache__", ".opencode"}
 
 # Dummy key for the llama.cpp server (it ignores Authorization, but the
 # graphify openai backend raises when OPENAI_API_KEY is unset).
 LOCAL_API_KEY = "local"
 LOCAL_MODEL_NAME = "gemma"
 
-# Extensions graphify treats as semantic (LLM-extracted) content — the union of
-# its document/paper/image/office/video detection sets. Only these can fail
-# extraction and stay unstamped.
+# Extensions graphify extracts via the semantic (LLM) pass — the union of its
+# document/paper/image/office/video detection sets. These are the files whose
+# semantic-extraction failure leaves them unstamped in the manifest (the AST
+# code stage can also leave files pending, but those runs exit 0 and write
+# outputs, so they never hit the failure ledger).
 _SEMANTIC_EXTS = frozenset(
     {
         ".md", ".mdx", ".qmd", ".skill", ".txt", ".rst", ".html", ".j2", ".jinja",
@@ -66,8 +69,11 @@ DEFAULT_EXCLUDES: tuple[str, ...] = ("*.xml",)
 FAILURE_LEDGER_NAME = "graph-failures.json"
 DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
 # Escalation adds exact-path --exclude args to the graphify command line; the
-# cap bounds both argv growth and the blast radius of a false positive.
+# per-run batch cap bounds a single round, the global cap bounds the list
+# forever (argv must stay well under ARG_MAX, and every entry is one more
+# file the graph will never see).
 MAX_ESCALATION_BATCH = 500
+MAX_ESCALATED_TOTAL = 2000
 
 
 def status_dirties_graph(status: str) -> bool:
@@ -109,11 +115,15 @@ class GraphifyUpdater:
         self.max_consecutive_failures = int(max_consecutive_failures)
         self._state_dir = Path(state_dir) if state_dir else DEFAULT_STATE_DIR
         self._marker = self._state_dir / DIRTY_MARKER_NAME
-        self._ledger_path = self._state_dir / FAILURE_LEDGER_NAME
+        # Ledger scoped per dest root: two cabinets sharing the default state
+        # dir must never apply each other's escalated excludes.
+        dest_digest = hashlib.sha1(str(self.dest_root).encode("utf-8")).hexdigest()[:8]
+        self._ledger_path = self._state_dir / f"graph-failures-{dest_digest}.json"
         self._consecutive_failures = 0
         self._escalated: list[str] = []
         self._surrender_logged = False
         self._last_unstamped: list[str] | None = None
+        self._attempt_start = 0.0
         self._load_ledger()
         self._timer: threading.Timer | None = None
         self._update_lock = threading.Lock()
@@ -219,8 +229,8 @@ class GraphifyUpdater:
                 # The retry cap: after this many failed runs the periodic
                 # poll stops re-arming every retry_seconds — the same doomed
                 # files would just be re-attempted forever. A real filing
-                # (mark_dirty) still re-arms one attempt, and `auto-file
-                # graph update` always runs on demand.
+                # (mark_dirty), a daemon restart's catch-up check, and
+                # `auto-file graph update` each still earn one attempt.
                 if not self._surrender_logged:
                     logger.warning(
                         "graph update failed %s consecutive time(s); not retrying "
@@ -279,17 +289,26 @@ class GraphifyUpdater:
     # -- failure ledger -------------------------------------------------------
 
     def _load_ledger(self) -> None:
-        """Restore failure state (counter + escalated excludes) across restarts."""
+        """Restore failure state (counter + escalated excludes) across restarts.
+
+        A corrupt or hand-edited ledger degrades to clean state field by
+        field — it must never take down updater construction (and with it
+        every CLI entry), which is the whole point of the best-effort design.
+        """
         try:
             data = json.loads(self._ledger_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
             return
         if not isinstance(data, dict):
             return
-        self._consecutive_failures = max(0, int(data.get("consecutive_failures", 0) or 0))
+        counter = data.get("consecutive_failures")
+        if isinstance(counter, int) and not isinstance(counter, bool) and counter >= 0:
+            self._consecutive_failures = counter
         escalated = data.get("escalated")
         if isinstance(escalated, list):
-            self._escalated = [str(p) for p in escalated if isinstance(p, str) and p]
+            self._escalated = [str(p) for p in escalated if isinstance(p, str) and p][
+                :MAX_ESCALATED_TOTAL
+            ]
         unstamped = data.get("last_unstamped")
         if isinstance(unstamped, list):
             self._last_unstamped = [str(p) for p in unstamped if isinstance(p, str) and p]
@@ -297,19 +316,30 @@ class GraphifyUpdater:
     def _save_ledger(self, last_unstamped: list[str]) -> None:
         self._last_unstamped = list(last_unstamped)
         try:
-            self._ledger_path.parent.mkdir(parents=True, exist_ok=True)
-            self._ledger_path.write_text(
-                json.dumps(
-                    {
-                        "consecutive_failures": self._consecutive_failures,
-                        "escalated": self._escalated,
-                        "last_unstamped": last_unstamped,
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
+            # 0700 dir + 0600 file: the ledger inventories cabinet document
+            # names (legal/medical/financial), so it stays private. Written
+            # atomically (tmp + rename) so a crash mid-write can never revert
+            # the ledger to "no failures" — that would fail-open into
+            # re-attempting doomed files.
+            self._ledger_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            payload = json.dumps(
+                {
+                    "consecutive_failures": self._consecutive_failures,
+                    "escalated": self._escalated,
+                    "last_unstamped": last_unstamped,
+                },
+                indent=2,
+                ensure_ascii=False,
             )
+            tmp = self._ledger_path.with_suffix(".json.tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, payload.encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.replace(tmp, self._ledger_path)
+            os.chmod(self._ledger_path.parent, 0o700)
         except OSError:
             logger.warning("could not write %s; failure tracking won't survive restarts", self._ledger_path)
 
@@ -330,6 +360,15 @@ class GraphifyUpdater:
         if not isinstance(manifest, dict) or not manifest:
             return []
         patterns = list(self.excludes) + list(self._escalated)
+        # Compile the pattern list once (fnmatch.translate -> one alternation):
+        # testing every semantic file against every pattern one fnmatch at a
+        # time is O(files x patterns) with a 256-entry regex cache that
+        # thrashes on big corpora.
+        combined = (
+            re.compile("|".join(f"(?:{fnmatch.translate(p)})" for p in patterns))
+            if patterns
+            else None
+        )
         unstamped: list[str] = []
         stack = [self.dest_root]
         while stack:
@@ -347,7 +386,7 @@ class GraphifyUpdater:
                                     continue
                                 if rel in manifest and manifest[rel].get("semantic_hash"):
                                     continue
-                                if any(fnmatch.fnmatch(rel, p) for p in patterns):
+                                if combined is not None and combined.match(rel):
                                     continue
                                 if entry.stat(follow_symlinks=False).st_mtime > attempt_start:
                                     continue
@@ -359,22 +398,44 @@ class GraphifyUpdater:
         return sorted(unstamped)
 
     @staticmethod
+    def _gitignore_escape(rel_path: str) -> str:
+        """Escape one relative path so graphify's gitignore engine treats it
+        as a literal path, not pattern syntax: a leading ``#`` would parse as
+        a comment (exclude silently dropped -> the failure loop never
+        converges), a leading ``!`` as negation (re-including files the
+        pattern excludes removed), and glob metachars would over-match
+        collateral files."""
+        escaped = rel_path.replace("\\", "\\\\")
+        for ch in ("*", "?", "["):
+            escaped = escaped.replace(ch, "\\" + ch)
+        if escaped.startswith("!"):
+            escaped = "\\!" + escaped[1:]
+        elif escaped.startswith("#"):
+            escaped = "\\#" + escaped[1:]
+        return escaped
+
+    @staticmethod
     def _dispatched_empty_count(result: subprocess.CompletedProcess) -> int:
         """Files graphify dispatched but got nothing back for (semantic stage ran)."""
         text = f"{result.stderr or ''}\n{result.stdout or ''}"
         return sum(int(m) for m in _DISPATCHED_EMPTY_RE.findall(text))
 
-    def _record_failure(self, result: subprocess.CompletedProcess) -> None:
+    def _record_failure(self, result: subprocess.CompletedProcess, infrastructure_failure: bool = False) -> None:
         self._consecutive_failures += 1
-        snapshot = self._unstamped_semantic_files(time.time())
+        # Cut the snapshot at the attempt's start, not the record time: files
+        # that arrived while the failed run was executing were never attempted
+        # by it and belong to the next run (the docstring contract).
+        snapshot = self._unstamped_semantic_files(self._attempt_start or time.time())
         previous = self._last_unstamped
         if (
             self._consecutive_failures >= self.max_consecutive_failures
             and previous is not None
+            and not infrastructure_failure
             and self._dispatched_empty_count(result) > 0
         ):
             repeated = sorted((set(previous) & set(snapshot)) - set(self._escalated))
-            batch = repeated[:MAX_ESCALATION_BATCH]
+            budget = max(0, MAX_ESCALATED_TOTAL - len(self._escalated))
+            batch = repeated[: min(MAX_ESCALATION_BATCH, budget)]
             if batch:
                 self._escalated.extend(batch)
                 logger.warning(
@@ -456,13 +517,21 @@ class GraphifyUpdater:
             "1",
         ]
         # Pattern excludes first (*.xml etc.), then exact paths escalated after
-        # repeated extraction failures. graphify persists the CLI excludes in
-        # graphify-out/.graphify_build.json, but passing them every run keeps
-        # the behavior independent of that sidecar file.
-        for pattern in list(self.excludes) + list(self._escalated):
+        # repeated extraction failures (escaped so graphify's gitignore engine
+        # treats them as literal paths, not pattern syntax). graphify persists
+        # the CLI excludes in graphify-out/.graphify_build.json, but passing
+        # them every run keeps the behavior independent of that sidecar file.
+        for pattern in list(self.excludes) + [self._gitignore_escape(p) for p in self._escalated]:
             cmd += ["--exclude", pattern]
         logger.info("Running graph update: %s", " ".join(cmd))
         self.server.begin_request()
+        # Snapshot cutoff for failure accounting: everything with a later
+        # mtime arrived while this run was executing and belongs to the next
+        # run — it was never attempted, so it must never count as "failing".
+        self._attempt_start = time.time()
+        server_pid_before, server_alive_before = getattr(
+            self.server, "managed_server_pid", lambda: (0, False)
+        )()
         try:
             result = subprocess.run(cmd, env=env, capture_output=True, text=True)
         finally:
@@ -472,10 +541,22 @@ class GraphifyUpdater:
 
         tail = (result.stdout or "")[-2000:]
         if result.returncode != 0:
-            self._record_failure(result)
+            # "Server died mid-run" is infrastructure, not evidence about the
+            # content: graphify reports every file in failed chunks the same
+            # way whether the model rejected them or the process vanished, so
+            # escalating on a dead server would mass-exclude healthy files.
+            server_died = (
+                server_alive_before
+                and server_pid_before > 0
+                and not getattr(self.server, "managed_server_pid", lambda: (0, False))()[1]
+            )
+            self._record_failure(result, infrastructure_failure=server_died)
             logger.warning(
-                "graphify extract exited %s; graph not updated\nstderr tail: %s\nstdout tail: %s",
+                "graphify extract exited %s%s; graph not updated\nstderr tail: %s\nstdout tail: %s",
                 result.returncode,
+                " (llama-server died mid-run — infrastructure failure, no escalation)"
+                if server_died
+                else "",
                 (result.stderr or "")[-2000:],
                 tail,
             )
