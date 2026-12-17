@@ -564,7 +564,7 @@ class LlamaServerManager:
         port: int = 8082,
         idle_seconds: int = 900,
         start_timeout: int = 900,
-        ctx: int = 8192,
+        ctx: int = 16384,
         ngl: int = 0,
         parallel: int = 1,
     ) -> None:
@@ -574,9 +574,10 @@ class LlamaServerManager:
         self.port = int(port)
         self.idle_seconds = int(idle_seconds)
         self.start_timeout = int(start_timeout)
-        # Context window for the spawned llama-server. Defaults to 8k so the
-        # same server can serve graphify's larger completion requests (the
-        # openai backend asks for up to 8192 completion tokens per call).
+        # Context window for the spawned llama-server. 16k (Gemma's sweet spot
+        # for this VRAM budget) so the same server can serve graphify's larger
+        # completion requests — an 8k window 400s every document whose prompt
+        # lands just over the line, and graphify then re-queues it forever.
         self.ctx = int(ctx)
         # GPU layer offload passed to llama-server (-ngl). 0 = CPU-only (the
         # long-standing default); a CUDA build with enough free VRAM can set

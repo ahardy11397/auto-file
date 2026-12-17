@@ -28,7 +28,7 @@ from auto_file.config import (
     set_config_value,
 )
 from auto_file.core.executor import FilePipelineExecutor, PipelineResult
-from auto_file.core.graphing import GraphifyUpdater, status_dirties_graph
+from auto_file.core.graphing import DEFAULT_EXCLUDES, GraphifyUpdater, status_dirties_graph
 from auto_file.core.taxonomy import load_taxonomy, taxonomy_to_yaml
 from auto_file.core.understander import LlamaServerManager
 from auto_file.core.watcher import FolderWatcher
@@ -131,6 +131,9 @@ def _llm_settings(config_file: Path | None) -> dict[str, Any]:
         "port": int(get_config_value("llm_port", 8082, config_file)),
         "idle_seconds": int(get_config_value("llm_idle_seconds", 900, config_file)),
         "ngl": int(get_config_value("llm_ngl", 0, config_file)),
+        # 16k default: an 8k window hard-fails every document whose prompt is
+        # just over the line, and the graph updater then retries it forever.
+        "ctx": int(get_config_value("llm_ctx", 16384, config_file)),
     }
     return {"backend": "llama.cpp", "server": server, "model": None, "warnings": warnings}
 
@@ -588,6 +591,11 @@ def _graphify_updater_from_config(
         dest_root=resolved_dest,
         server=server,
         quiet_seconds=float(get_config_value("graphify_quiet_seconds", 600, config_file)),
+        excludes=list(
+            get_config_value("graphify_excludes", None, config_file)
+            if get_config_value("graphify_excludes", None, config_file) is not None
+            else DEFAULT_EXCLUDES
+        ),
         state_dir=state_dir,
     )
     # Startup check: schedule a catch-up when the graph is missing, was left

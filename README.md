@@ -144,6 +144,7 @@ is picked up automatically from the model's folder when exactly one
 | `llm_mmproj` | auto-detected | Vision projector for scanned pages |
 | `llm_port` | `8082` | Local port the server binds to |
 | `llm_idle_seconds` | `900` | Shut the server down after this idle time |
+| `llm_ctx` | `16384` | Context window for the llama.cpp server — an 8k window hard-fails every document whose prompt is just over the line |
 | `min_understanding_words` | `25` | Words needed before a document counts as understood |
 | `min_understanding_chars` | `120` | Characters needed before a document counts as understood |
 
@@ -215,6 +216,15 @@ Gemma server the sorter uses — nothing ever leaves the machine.
   minutes after the last filing goes quiet, an update runs in the background
   covering everything filed since the last one. Failures are logged and
   retried after a backoff — filing itself is never affected.
+- Documents that cannot fit the model context window (giant SMS-export XMLs,
+  100 MB+ PDFs) can never produce graph nodes. To keep them from being
+  re-attempted forever, updates pass `--exclude` patterns to graphify
+  (default: `*.xml`), and after three consecutive failed update runs the
+  watcher stops re-trying on its own — a new filing or `auto-file graph
+  update` re-arms it. Files that failed extraction across consecutive failed
+  runs are escalated to exact-path excludes and logged in
+  `~/.local/state/auto-file/graph-failures.json`; remove entries there to
+  retry them.
 - The graph is checked for staleness automatically: on every start (`watch`,
   `sort`, `graph update`) and once an hour from the running watcher. A graph
   that is missing, marked dirty, or older than the newest corpus file (manual
@@ -229,7 +239,8 @@ graphify explain "Alpha Lease"
 ```
 
 - Configuration (config.json): `graphify_enabled` (default `true`),
-  `graphify_quiet_seconds` (default `600`).
+  `graphify_quiet_seconds` (default `600`), `graphify_excludes` (default
+  `["*.xml"]` — set to `[]` to disable pattern excludes).
 - Requires the `graphify` CLI on PATH (uv tool install graphifyy). Service
   units need that path declared explicitly — systemd's default PATH does not
   include `~/.local/bin`.

@@ -10,15 +10,18 @@ nothing here may ever break filing.
 
 from __future__ import annotations
 
+import fnmatch
+import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from auto_file.core.understander import LlamaServerManager
 
@@ -28,12 +31,43 @@ DIRTY_MARKER_NAME = "graph-dirty"
 DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "auto-file"
 
 # Never descend into these while looking for corpus files newer than the graph.
-_IGNORED_DIRS = {"graphify-out", ".git", ".hg", ".svn", "node_modules", "__pycache__", ".opencode"}
+_IGNORED_DIRS = {"graphify-out", ".git", ".hg", ".svn", "node_modules", "__pycache__", ".opencode", "converted"}
 
 # Dummy key for the llama.cpp server (it ignores Authorization, but the
 # graphify openai backend raises when OPENAI_API_KEY is unset).
 LOCAL_API_KEY = "local"
 LOCAL_MODEL_NAME = "gemma"
+
+# Extensions graphify treats as semantic (LLM-extracted) content — the union of
+# its document/paper/image/office/video detection sets. Only these can fail
+# extraction and stay unstamped.
+_SEMANTIC_EXTS = frozenset(
+    {
+        ".md", ".mdx", ".qmd", ".skill", ".txt", ".rst", ".html", ".j2", ".jinja",
+        ".jinja2", ".tpl", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
+        ".docx", ".xlsx", ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".mp3",
+        ".wav", ".m4a", ".ogg",
+    }
+)
+
+# graphify reports files it dispatched but got nothing back for, e.g.
+# "[graphify] WARNING: 12/40 dispatched file(s) produced no nodes ...". That
+# count is the proof the semantic stage actually ran and failed on real work;
+# without it, a run that crashed during detection looks identical to one whose
+# files genuinely cannot be extracted.
+_DISPATCHED_EMPTY_RE = re.compile(r"(\d+)/\d+ dispatched file\(s\) produced no nodes")
+
+# Default per-run excludes. The cabinet's giant SMS-export XMLs (one is 10 GB)
+# overflow the model context — and their size makes reading them an OOM risk —
+# so they can never produce graph nodes. Override with the `graphify_excludes`
+# config key; set it to [] to disable pattern excludes entirely.
+DEFAULT_EXCLUDES: tuple[str, ...] = ("*.xml",)
+
+FAILURE_LEDGER_NAME = "graph-failures.json"
+DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
+# Escalation adds exact-path --exclude args to the graphify command line; the
+# cap bounds both argv growth and the blast radius of a false positive.
+MAX_ESCALATION_BATCH = 500
 
 
 def status_dirties_graph(status: str) -> bool:
@@ -62,14 +96,25 @@ class GraphifyUpdater:
         state_dir: Path | None = None,
         retry_seconds: float = 900,
         rescan_seconds: float = 3600,
+        excludes: Iterable[str] | None = None,
+        max_consecutive_failures: int = DEFAULT_MAX_CONSECUTIVE_FAILURES,
     ) -> None:
         self.dest_root = Path(dest_root)
         self.server = server
         self.quiet_seconds = float(quiet_seconds)
         self.retry_seconds = float(retry_seconds)
         self.rescan_seconds = float(rescan_seconds)
+        # gitignore-style patterns passed as --exclude on every extract run.
+        self.excludes = [str(p) for p in excludes] if excludes is not None else list(DEFAULT_EXCLUDES)
+        self.max_consecutive_failures = int(max_consecutive_failures)
         self._state_dir = Path(state_dir) if state_dir else DEFAULT_STATE_DIR
         self._marker = self._state_dir / DIRTY_MARKER_NAME
+        self._ledger_path = self._state_dir / FAILURE_LEDGER_NAME
+        self._consecutive_failures = 0
+        self._escalated: list[str] = []
+        self._surrender_logged = False
+        self._last_unstamped: list[str] | None = None
+        self._load_ledger()
         self._timer: threading.Timer | None = None
         self._update_lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -77,6 +122,11 @@ class GraphifyUpdater:
         self._last_deep_scan = 0.0
 
     # -- dirty tracking ------------------------------------------------------
+
+    @property
+    def consecutive_failures(self) -> int:
+        """Consecutive failed update attempts (persisted across restarts)."""
+        return self._consecutive_failures
 
     @property
     def graph_path(self) -> Path:
@@ -87,9 +137,15 @@ class GraphifyUpdater:
         return self._marker.exists()
 
     def mark_dirty(self) -> bool:
-        """Flag the graph stale and (re)start the quiet-period timer."""
+        """Flag the graph stale and (re)start the quiet-period timer.
+
+        Called by the watcher whenever a document is actually filed, so it
+        re-arms updates even after the retry cap surrendered — a real filing
+        always earns one fresh attempt.
+        """
         self._marker.parent.mkdir(parents=True, exist_ok=True)
         self._marker.touch()
+        self._surrender_logged = False
         if self._timer is not None:
             self._timer.cancel()
         self._timer = threading.Timer(self.quiet_seconds, self._timer_fired)
@@ -159,6 +215,21 @@ class GraphifyUpdater:
         if self.dirty:
             if now - self._last_attempt < self.retry_seconds:
                 return False
+            if self._consecutive_failures >= self.max_consecutive_failures:
+                # The retry cap: after this many failed runs the periodic
+                # poll stops re-arming every retry_seconds — the same doomed
+                # files would just be re-attempted forever. A real filing
+                # (mark_dirty) still re-arms one attempt, and `auto-file
+                # graph update` always runs on demand.
+                if not self._surrender_logged:
+                    logger.warning(
+                        "graph update failed %s consecutive time(s); not retrying "
+                        "automatically until new files are filed (run 'auto-file "
+                        "graph update' to retry now)",
+                        self._consecutive_failures,
+                    )
+                    self._surrender_logged = True
+                return False
             return self.mark_dirty()
         if deep is None:
             deep = now - self._last_deep_scan >= self.rescan_seconds
@@ -201,7 +272,132 @@ class GraphifyUpdater:
             "last_updated": last_updated,
             "needs_update": reason is not None,
             "reason": reason,
+            "consecutive_failures": self._consecutive_failures,
+            "excluded_files": len(self._escalated),
         }
+
+    # -- failure ledger -------------------------------------------------------
+
+    def _load_ledger(self) -> None:
+        """Restore failure state (counter + escalated excludes) across restarts."""
+        try:
+            data = json.loads(self._ledger_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        self._consecutive_failures = max(0, int(data.get("consecutive_failures", 0) or 0))
+        escalated = data.get("escalated")
+        if isinstance(escalated, list):
+            self._escalated = [str(p) for p in escalated if isinstance(p, str) and p]
+        unstamped = data.get("last_unstamped")
+        if isinstance(unstamped, list):
+            self._last_unstamped = [str(p) for p in unstamped if isinstance(p, str) and p]
+
+    def _save_ledger(self, last_unstamped: list[str]) -> None:
+        self._last_unstamped = list(last_unstamped)
+        try:
+            self._ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            self._ledger_path.write_text(
+                json.dumps(
+                    {
+                        "consecutive_failures": self._consecutive_failures,
+                        "escalated": self._escalated,
+                        "last_unstamped": last_unstamped,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+        except OSError:
+            logger.warning("could not write %s; failure tracking won't survive restarts", self._ledger_path)
+
+    def _unstamped_semantic_files(self, attempt_start: float) -> list[str]:
+        """Semantic corpus files (relative paths) that extraction never stamped.
+
+        The manifest lists only files that produced extraction output, so a
+        semantic file absent from it either failed or was never attempted.
+        Files excluded by pattern or by a previous escalation can never be
+        stamped and are filtered out, as are files that arrived mid-run (their
+        mtime is newer than the attempt's start — they belong to the next run).
+        """
+        manifest_path = self.dest_root / "graphify-out" / "manifest.json"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        if not isinstance(manifest, dict) or not manifest:
+            return []
+        patterns = list(self.excludes) + list(self._escalated)
+        unstamped: list[str] = []
+        stack = [self.dest_root]
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if entry.name not in _IGNORED_DIRS:
+                                    stack.append(Path(entry.path))
+                            elif entry.is_file(follow_symlinks=False):
+                                rel = entry.path[len(str(self.dest_root)) + 1 :]
+                                if os.path.splitext(entry.name)[1].lower() not in _SEMANTIC_EXTS:
+                                    continue
+                                if rel in manifest and manifest[rel].get("semantic_hash"):
+                                    continue
+                                if any(fnmatch.fnmatch(rel, p) for p in patterns):
+                                    continue
+                                if entry.stat(follow_symlinks=False).st_mtime > attempt_start:
+                                    continue
+                                unstamped.append(rel)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return sorted(unstamped)
+
+    @staticmethod
+    def _dispatched_empty_count(result: subprocess.CompletedProcess) -> int:
+        """Files graphify dispatched but got nothing back for (semantic stage ran)."""
+        text = f"{result.stderr or ''}\n{result.stdout or ''}"
+        return sum(int(m) for m in _DISPATCHED_EMPTY_RE.findall(text))
+
+    def _record_failure(self, result: subprocess.CompletedProcess) -> None:
+        self._consecutive_failures += 1
+        snapshot = self._unstamped_semantic_files(time.time())
+        previous = self._last_unstamped
+        if (
+            self._consecutive_failures >= self.max_consecutive_failures
+            and previous is not None
+            and self._dispatched_empty_count(result) > 0
+        ):
+            repeated = sorted((set(previous) & set(snapshot)) - set(self._escalated))
+            batch = repeated[:MAX_ESCALATION_BATCH]
+            if batch:
+                self._escalated.extend(batch)
+                logger.warning(
+                    "graph update kept failing on the same files; excluded %d "
+                    "repeatedly-failing file(s) from future updates (e.g. %s). "
+                    "Remove entries from %s to retry them.",
+                    len(batch),
+                    ", ".join(batch[:3]),
+                    self._ledger_path,
+                )
+        self._save_ledger(snapshot)
+
+    def _record_success(self) -> None:
+        self._consecutive_failures = 0
+        self._surrender_logged = False
+        if self._escalated:
+            logger.info(
+                "graph update succeeded; %d unextractable file(s) remain excluded "
+                "(ledger: %s)",
+                len(self._escalated),
+                self._ledger_path,
+            )
+        self._save_ledger([])
 
     # -- the update itself -----------------------------------------------------
 
@@ -259,6 +455,12 @@ class GraphifyUpdater:
             "--max-concurrency",
             "1",
         ]
+        # Pattern excludes first (*.xml etc.), then exact paths escalated after
+        # repeated extraction failures. graphify persists the CLI excludes in
+        # graphify-out/.graphify_build.json, but passing them every run keeps
+        # the behavior independent of that sidecar file.
+        for pattern in list(self.excludes) + list(self._escalated):
+            cmd += ["--exclude", pattern]
         logger.info("Running graph update: %s", " ".join(cmd))
         self.server.begin_request()
         try:
@@ -270,6 +472,7 @@ class GraphifyUpdater:
 
         tail = (result.stdout or "")[-2000:]
         if result.returncode != 0:
+            self._record_failure(result)
             logger.warning(
                 "graphify extract exited %s; graph not updated\nstderr tail: %s\nstdout tail: %s",
                 result.returncode,
@@ -277,6 +480,7 @@ class GraphifyUpdater:
                 tail,
             )
             return False
+        self._record_success()
         logger.info("Graph update finished%s:\n%s", " (force rebuild)" if force else "", tail)
         self._marker.unlink(missing_ok=True)
         return True
