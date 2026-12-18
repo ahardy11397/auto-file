@@ -1522,6 +1522,55 @@ def test_ensure_running_cold_path_still_kills_orphan(tmp_path, monkeypatch):
         mgr._clear_pidfile()
 
 
+def test_signaled_exit_is_infrastructure_not_failure(tmp_path, monkeypatch):
+    """A graphify run killed by a signal (reboot, service stop) must not count
+    toward the failure cap or feed escalation: it carries no information about
+    the content, and burning a strike on every reboot would surrender the
+    updater after three infra events — while its stale baseline snapshot
+    (thousands of files) could mass-escalate healthy files."""
+    dest = tmp_path / "cabinet"
+    _make_graph(dest)
+    (dest / "doomed.md").write_text("x")
+    _stamped_manifest(dest, ["stamped.md"])
+
+    class FakeServer:
+        url = "http://127.0.0.1:8082"
+        def ensure_running(self): return True
+        def begin_request(self): pass
+        def end_request(self): pass
+        def managed_server_pid(self):
+            return (4242, True)
+
+    # SIGTERM: subprocess reports negative returncode
+    monkeypatch.setattr("auto_file.core.graphing.shutil.which", lambda name: "/usr/local/bin/graphify")
+    monkeypatch.setattr(
+        "auto_file.core.graphing.subprocess.run",
+        lambda cmd, env=None, **kw: subprocess.CompletedProcess(cmd, -15, stdout="", stderr=""),
+    )
+    updater = GraphifyUpdater(
+        dest_root=dest,
+        server=FakeServer(),
+        state_dir=tmp_path,
+        excludes=[],
+        max_consecutive_failures=2,
+        retry_seconds=0,
+    )
+    try:
+        updater.mark_dirty()
+        updater.stop()
+        updater.update_now()
+        updater.update_now()
+        assert updater.consecutive_failures == 0  # signals never count
+        ledger = _ledger_json(tmp_path)
+        assert ledger["consecutive_failures"] == 0
+        assert ledger["escalated"] == []
+        assert updater.dirty  # still stale, marker intact for the next retry
+        # poll is not surrendered by infra kills
+        assert updater.poll(deep=False) is not None
+    finally:
+        updater.stop()
+
+
 def test_server_death_during_run_blocks_escalation(tmp_path, monkeypatch):
     """A mid-run server death is infrastructure, not content failure: the update
     must count the failure but never escalate files to permanent excludes."""

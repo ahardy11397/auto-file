@@ -420,8 +420,14 @@ class GraphifyUpdater:
         text = f"{result.stderr or ''}\n{result.stdout or ''}"
         return sum(int(m) for m in _DISPATCHED_EMPTY_RE.findall(text))
 
-    def _record_failure(self, result: subprocess.CompletedProcess, infrastructure_failure: bool = False) -> None:
-        self._consecutive_failures += 1
+    def _record_failure(
+        self,
+        result: subprocess.CompletedProcess,
+        infrastructure_failure: bool = False,
+        count_failure: bool = True,
+    ) -> None:
+        if count_failure:
+            self._consecutive_failures += 1
         # Cut the snapshot at the attempt's start, not the record time: files
         # that arrived while the failed run was executing were never attempted
         # by it and belong to the next run (the docstring contract).
@@ -550,13 +556,23 @@ class GraphifyUpdater:
                 and server_pid_before > 0
                 and not getattr(self.server, "managed_server_pid", lambda: (0, False))()[1]
             )
-            self._record_failure(result, infrastructure_failure=server_died)
+            # A signal-terminated run (reboot, service stop/restart, manual
+            # kill) is likewise infrastructure: it says nothing about the
+            # content, and counting it would burn a retry-cap strike on every
+            # reboot — while its stale baseline snapshot (potentially the
+            # whole unstamped corpus) could mass-escalate healthy files.
+            interrupted = result.returncode < 0
+            self._record_failure(
+                result,
+                infrastructure_failure=server_died or interrupted,
+                count_failure=not interrupted,
+            )
             logger.warning(
                 "graphify extract exited %s%s; graph not updated\nstderr tail: %s\nstdout tail: %s",
                 result.returncode,
-                " (llama-server died mid-run — infrastructure failure, no escalation)"
-                if server_died
-                else "",
+                " (interrupted by signal — retry scheduled, not counted as failure)"
+                if interrupted
+                else (" (llama-server died mid-run — infrastructure failure, no escalation)" if server_died else ""),
                 (result.stderr or "")[-2000:],
                 tail,
             )
