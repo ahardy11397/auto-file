@@ -18,6 +18,12 @@ from auto_file.core.dispatcher import LayaDispatcher
 from auto_file.core.extractors import get_extractor_for_tool
 from auto_file.core.naming import compute_file_sha256, resolve_target_filename
 from auto_file.core.router import TaxonomyRouter
+from auto_file.core.security import (
+    detect_injection_in_content,
+    detect_injection_in_understanding,
+    ensure_within_root,
+    is_unsafe_source_path,
+)
 from auto_file.core.taxonomy import load_taxonomy
 from auto_file.core.understander import GemmaUnderstander, normalize_date_string
 
@@ -153,6 +159,7 @@ class FilePipelineExecutor:
         reason: str,
         dry_run: bool,
         run_id: str | None,
+        extra_details: dict[str, Any] | None = None,
     ) -> PipelineResult:
         """Build a needs_review result: the file stays untouched in place."""
         details: dict[str, Any] = {
@@ -162,6 +169,8 @@ class FilePipelineExecutor:
             "date_value": metadata.mtime.strftime("%Y-%m-%d"),
             "reason": reason,
         }
+        if extra_details:
+            details.update(extra_details)
         if not dry_run and self.audit_ledger is not None:
             active_run_id = run_id
             need_finish = False
@@ -228,6 +237,8 @@ class FilePipelineExecutor:
         resolved: Any = None
 
         try:
+            if is_unsafe_source_path(orig_path):
+                raise ValueError(f"Refusing to process symbolic link: {orig_path}")
             if not orig_path.exists():
                 raise FileNotFoundError(f"Source file not found: {orig_path}")
             if not orig_path.is_file():
@@ -243,6 +254,26 @@ class FilePipelineExecutor:
             extractor = get_extractor_for_tool(tool_name)
             extracted = extractor.extract(metadata)
 
+            # 3.5 Input prompt-injection gate: hold suspicious files in place
+            # before invoking the LLM.
+            if not force:
+                input_signals = detect_injection_in_content(extracted, filename_hint=orig_path.name)
+                if input_signals:
+                    logger.warning(
+                        "Suspected prompt injection in %s (%s); leaving in inbox for review",
+                        orig_path.name,
+                        ", ".join(input_signals),
+                    )
+                    return self._needs_review_result(
+                        orig_path,
+                        metadata,
+                        tool_name,
+                        "suspected_prompt_injection",
+                        dry_run,
+                        run_id,
+                        extra_details={"injection_signals": input_signals},
+                    )
+
             # 4. Multimodal semantic understanding
             understanding = self.understander.understand(extracted, filename_hint=orig_path.name)
 
@@ -253,6 +284,27 @@ class FilePipelineExecutor:
                 return self._needs_review_result(
                     orig_path, metadata, tool_name, "insufficient_understanding", dry_run, run_id
                 )
+
+            # 4.6 Output prompt-injection gate: catch instructions that survived
+            # or emerged from stage-1 understanding (e.g. from scanned image text)
+            # before feeding summary/description into stage-2 routing.
+            if not force:
+                output_signals = detect_injection_in_understanding(understanding)
+                if output_signals:
+                    logger.warning(
+                        "Suspected prompt injection in understanding output for %s (%s); leaving in inbox for review",
+                        orig_path.name,
+                        ", ".join(output_signals),
+                    )
+                    return self._needs_review_result(
+                        orig_path,
+                        metadata,
+                        tool_name,
+                        "suspected_prompt_injection",
+                        dry_run,
+                        run_id,
+                        extra_details={"injection_signals": output_signals},
+                    )
 
             # 5. Destination routing — LLM picks from the real folder tree
             # when available; the keyword router is the no-LLM fallback. An
@@ -315,6 +367,7 @@ class FilePipelineExecutor:
                 destination_dir=target_dir,
                 file_sha256=metadata.sha256,
             )
+            ensure_within_root(resolved.target_path, self.target_root)
 
             try:
                 proposed_rel = resolved.target_path.relative_to(self.target_root)
@@ -390,6 +443,16 @@ class FilePipelineExecutor:
 
             # Case 3: Live move - create parents, atomic move, verify, and record audit event
             resolved.target_path.parent.mkdir(parents=True, exist_ok=True)
+            # Re-verify containment immediately before the move: a concurrent
+            # local writer can swap a destination ancestor for a symlink
+            # between the first check and now (TOCTOU). mkdir(exist_ok=True)
+            # succeeds silently through a symlinked directory, and
+            # shutil.move would happily write through it.
+            ensure_within_root(resolved.target_path, self.target_root)
+            if is_unsafe_source_path(orig_path):
+                raise ValueError(
+                    f"Source swapped for a symbolic link before the move: {orig_path}"
+                )
             shutil.move(str(orig_path), str(resolved.target_path))
             file_moved = True
 
@@ -521,11 +584,11 @@ class FilePipelineExecutor:
         if not source_path.is_dir():
             raise NotADirectoryError(f"Source path is not a directory: {source_path}")
 
-        # Discover files
+        # Discover files (skip symlinks)
         if recursive:
-            candidates = [p for p in source_path.rglob("*") if p.is_file()]
+            candidates = [p for p in source_path.rglob("*") if p.is_file() and not p.is_symlink()]
         else:
-            candidates = [p for p in source_path.iterdir() if p.is_file()]
+            candidates = [p for p in source_path.iterdir() if p.is_file() and not p.is_symlink()]
 
         # Filter out hidden files / dotfiles (e.g. .DS_Store, .git) and
         # inbox marker placeholders that must never be sorted

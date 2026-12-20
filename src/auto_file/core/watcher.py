@@ -152,6 +152,9 @@ class FolderWatcher:
 
     def _queue_file(self, path: Path) -> bool:
         """Queue or reset debounce timer for a file path. Returns True when queued."""
+        if path.is_symlink():
+            return False
+
         try:
             resolved_path = path.resolve()
         except OSError:

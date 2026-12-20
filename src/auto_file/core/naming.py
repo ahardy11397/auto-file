@@ -108,17 +108,24 @@ def resolve_target_filename(
     ext = extension if extension is not None else (original_extension or "")
     dest_dir = Path(destination_dir)
 
-    # Normalize extension to lowercase and ensure leading dot if present
-    ext_clean = ext.strip().lower()
-    if ext_clean and not ext_clean.startswith("."):
+    # Normalize extension to lowercase, strip unsafe path characters, and ensure single leading dot
+    ext_clean = ext.strip().lower().replace("\x00", "")
+    ext_clean = ext_clean.replace("/", "").replace("\\", "").replace("..", "")
+    ext_clean = ext_clean.lstrip(".")
+    ext_clean = re.sub(r"[^a-z0-9.+-]+", "", ext_clean)[:24].strip(".")
+    if ext_clean:
         ext_clean = f".{ext_clean}"
+
+    # Sanitize date_str to prevent path traversal from direct callers
+    safe_date = (date_str or "").replace("\x00", "").replace("/", "").replace("\\", "").replace("..", "")
+    safe_date = re.sub(r"[^A-Za-z0-9_-]+", "", safe_date).strip("_-")
 
     # Build base stem from date and sanitized slug
     slug = sanitize_slug(desc)
-    if date_str and slug:
-        stem = f"{date_str}_{slug}"
-    elif date_str:
-        stem = f"{date_str}_document"
+    if safe_date and slug:
+        stem = f"{safe_date}_{slug}"
+    elif safe_date:
+        stem = f"{safe_date}_document"
     elif slug:
         stem = slug
     else:

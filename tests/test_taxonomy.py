@@ -4,6 +4,7 @@ import json
 import textwrap
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from auto_file.cli import app
@@ -535,3 +536,11 @@ def test_cli_sort_rejects_invalid_structure_file(tmp_path):
 
     result = runner.invoke(app, ["sort", "--dry-run", "--config-file", str(cfg)])
     assert result.exit_code == 1
+
+
+def test_validate_folder_segment_rejects_control_characters():
+    from auto_file.core.taxonomy import _validate_folder_segment
+
+    for bad in ("Foo\nBar", "Foo\rBar", "Foo\tBar", "Foo\x0bBar"):
+        with pytest.raises(ValueError):
+            _validate_folder_segment(bad, "test")

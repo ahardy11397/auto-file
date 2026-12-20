@@ -28,21 +28,30 @@ class PDFExtractor(BaseExtractor):
                 page_count = len(reader.pages)
                 metadata_hints["page_count"] = page_count
 
-                # Extract PDF document metadata if available
+                # Extract bounded PDF document metadata if available
                 if reader.metadata:
                     try:
+                        meta_count = 0
                         for k, v in reader.metadata.items():
+                            if meta_count >= 16:
+                                break
                             if v and isinstance(v, str):
-                                clean_key = str(k).lstrip("/").lower()
-                                metadata_hints[clean_key] = v
+                                clean_key = str(k).lstrip("/").lower()[:64]
+                                metadata_hints[clean_key] = v[:200]
+                                meta_count += 1
                     except Exception:
                         pass
 
                 text_parts = []
-                for page in reader.pages:
+                total_chars = 0
+                for page_idx, page in enumerate(reader.pages):
+                    if page_idx >= 50 or total_chars > 8000:
+                        break
                     extracted = page.extract_text()
                     if extracted:
-                        text_parts.append(extracted.strip())
+                        chunk = extracted.strip()
+                        text_parts.append(chunk)
+                        total_chars += len(chunk) + 2
 
                 raw_text = "\n\n".join(text_parts).strip()
             finally:

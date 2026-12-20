@@ -45,6 +45,8 @@ from pathlib import Path
 
 import yaml
 
+from auto_file.core.security import strip_invisible_and_control
+
 CANONICAL_PEOPLE: list[str] = ["Alpha", "Bravo", "Charlie", "Delta", "Echo"]
 
 ROOT_CATEGORIES: list[str] = [
@@ -300,19 +302,39 @@ class Taxonomy:
         return None
 
 
-def sanitize_folder_name(name: str) -> str:
+def sanitize_folder_name(name: str, max_length: int = 64) -> str:
     """Sanitize an entity, case, or account string for directory path safety."""
     if not name:
         return ""
-    text = unicodedata.normalize("NFKD", name)
+    cleaned = strip_invisible_and_control(str(name), preserve_newlines=False)
+    text = unicodedata.normalize("NFKD", cleaned)
     text = text.encode("ascii", "ignore").decode("ascii")
     text = re.sub(r"[^\w\-.]+", "_", text)
+    text = re.sub(r"\.{2,}", ".", text)
     text = re.sub(r"_+", "_", text)
-    text = text.strip("_")
+    text = text.strip("._-")
+    if max_length > 0:
+        text = text[:max_length].rstrip("._-")
     # "." and ".." would move the file out of the chosen folder.
-    if text in {".", ".."}:
+    if not text or text in {".", ".."}:
         return ""
     return text
+
+
+def _validate_folder_segment(name: str, context: str) -> str:
+    """Validate a single folder name from a taxonomy YAML file."""
+    cleaned = str(name).strip()
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or cleaned.startswith(".")
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "\x00" in cleaned
+        or any(c in cleaned for c in "\n\r\t\x0b\x0c")
+    ):
+        raise ValueError(f"Unsafe folder name {name!r} in {context}")
+    return cleaned
 
 
 def child_key(name: str) -> str:
@@ -373,7 +395,7 @@ def _parse_folder_spec(
 
     if isinstance(spec, list):
         for item in spec:
-            children.append(str(item))
+            children.append(_validate_folder_segment(str(item), "subfolder"))
         return children, child_keywords, grandchildren, dynamic
 
     if not isinstance(spec, dict):
@@ -386,7 +408,7 @@ def _parse_folder_spec(
         raise ValueError(f"Invalid 'subfolders' value: {subfolders!r}")
 
     for name, child_spec in subfolders.items():
-        child_name = str(name)
+        child_name = _validate_folder_segment(str(name), "subfolder")
         children.append(child_name)
         if isinstance(child_spec, dict):
             keywords = child_spec.get("keywords") or []
@@ -397,11 +419,17 @@ def _parse_folder_spec(
             subs = child_spec.get("subfolders") or []
             if isinstance(subs, dict):
                 # Mapping form: {Grandchild: {...}} — preserve declaration order.
-                grandchildren[child_name] = [str(s) for s in subs]
+                grandchildren[child_name] = [
+                    _validate_folder_segment(str(s), f"grandchild of {child_name}") for s in subs
+                ]
             elif isinstance(subs, (list, tuple)):
-                grandchildren[child_name] = [str(s) for s in subs]
+                grandchildren[child_name] = [
+                    _validate_folder_segment(str(s), f"grandchild of {child_name}") for s in subs
+                ]
         elif isinstance(child_spec, (list, tuple)):
-            grandchildren[child_name] = [str(s) for s in child_spec]
+            grandchildren[child_name] = [
+                _validate_folder_segment(str(s), f"grandchild of {child_name}") for s in child_spec
+            ]
 
     return children, child_keywords, grandchildren, dynamic
 
@@ -437,7 +465,7 @@ def load_taxonomy(path: Path | str) -> Taxonomy:
     dynamic_children: dict[str, set[str]] = {}
 
     for root_name, root_spec in roots_spec.items():
-        root = str(root_name)
+        root = _validate_folder_segment(str(root_name), "roots")
         roots.append(root)
         if isinstance(root_spec, dict):
             keywords = root_spec.get("keywords") or []
@@ -472,7 +500,7 @@ def load_taxonomy(path: Path | str) -> Taxonomy:
 
     person_root = data.get("person_root")
     if person_root:
-        taxonomy.person_root = str(person_root)
+        taxonomy.person_root = _validate_folder_segment(str(person_root), "person_root")
     else:
         for root in roots:
             if _norm(root) == "people":
@@ -481,13 +509,15 @@ def load_taxonomy(path: Path | str) -> Taxonomy:
 
     people = data.get("people")
     if isinstance(people, (list, tuple)) and people:
-        taxonomy.people = [str(p) for p in people]
+        taxonomy.people = [_validate_folder_segment(str(p), "people") for p in people]
     elif taxonomy.person_root is not None:
         taxonomy.people = list(children.get(taxonomy.person_root, []))
 
     person_subfolders = data.get("person_subfolders")
     if isinstance(person_subfolders, (list, tuple)) and person_subfolders:
-        taxonomy.person_subfolders = [str(p) for p in person_subfolders]
+        taxonomy.person_subfolders = [
+            _validate_folder_segment(str(p), "person_subfolders") for p in person_subfolders
+        ]
 
     return taxonomy
 

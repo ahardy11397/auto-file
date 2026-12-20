@@ -44,12 +44,16 @@ class AudioExtractor(BaseExtractor):
                 raw_date = _get_tag_value(tags, ["TDRC", "TYER", "date", "\xa9day", "DATE", "year", "YEAR"])
 
                 if title:
+                    title = title[:200]
                     metadata_hints["title"] = title
                 if artist:
+                    artist = artist[:200]
                     metadata_hints["artist"] = artist
                 if album:
+                    album = album[:200]
                     metadata_hints["album"] = album
                 if raw_date:
+                    raw_date = raw_date[:200]
                     metadata_hints["raw_date"] = raw_date
                     m = re.search(r"(\d{4})[:\-](\d{2})[:\-](\d{2})", raw_date)
                     if m:

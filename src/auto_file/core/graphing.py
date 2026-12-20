@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import os
@@ -20,10 +21,20 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
+from auto_file.core.detector import detect_file_metadata
+from auto_file.core.extractors.pdf import PDFExtractor
+from auto_file.core.security import (
+    detect_injection_in_content,
+    detect_injection_in_image,
+    detect_prompt_injection,
+    harden_openai_chat_payload,
+)
 from auto_file.core.understander import LlamaServerManager
 
 logger = logging.getLogger(__name__)
@@ -52,6 +63,118 @@ _SEMANTIC_EXTS = frozenset(
         ".wav", ".m4a", ".ogg",
     }
 )
+
+_TEXT_SCAN_EXTS = frozenset(
+    {
+        ".md", ".mdx", ".qmd", ".skill", ".txt", ".rst", ".html", ".j2", ".jinja",
+        ".jinja2", ".tpl",
+    }
+)
+
+_IMAGE_SCAN_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+_MAX_PROXY_BODY_BYTES = 64 * 1024 * 1024  # 64 MB
+
+
+class _GraphifyPromptProxy:
+    """Ephemeral localhost OpenAI-compatible proxy that hardens graphify requests.
+
+    Intercepts ``/v1/chat/completions`` requests on ``127.0.0.1:<ephemeral>``,
+    applies ``harden_openai_chat_payload`` (system prompt reinforcement,
+    Gemma/Unicode smuggling neutralization without stripping ZWSP, randomized
+    ``<untrusted_corpus_*>`` framing, and OCR filtering of poisoned images),
+    and forwards requests to the local llama-server.
+    """
+
+    def __init__(self, upstream_url: str, *, ocr_images: bool = True) -> None:
+        self.upstream_url = upstream_url.rstrip("/")
+        self.ocr_images = ocr_images
+        self.requests_hardened = 0
+        self.blocked_images = 0
+        self._stats_lock = threading.Lock()
+        proxy = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _send_bytes(self, status: int, data: bytes, content_type: str = "application/json") -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _forward(self, method: str, body: bytes | None = None) -> None:
+                headers: dict[str, str] = {}
+                auth = self.headers.get("Authorization")
+                if auth:
+                    headers["Authorization"] = auth
+                ctype = self.headers.get("Content-Type")
+                if ctype:
+                    headers["Content-Type"] = ctype
+                req = urllib.request.Request(
+                    f"{proxy.upstream_url}{self.path}",
+                    data=body,
+                    headers=headers,
+                    method=method,
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=600) as resp:
+                        resp_body = resp.read()
+                        resp_ctype = resp.headers.get("Content-Type", "application/json")
+                        self._send_bytes(resp.status, resp_body, resp_ctype)
+                except urllib.error.HTTPError as exc:
+                    err_body = exc.read()
+                    err_ctype = exc.headers.get("Content-Type", "application/json") if exc.headers else "application/json"
+                    self._send_bytes(exc.code, err_body, err_ctype)
+                except Exception as exc:
+                    payload = json.dumps({"error": f"upstream unreachable: {exc}"}).encode("utf-8")
+                    self._send_bytes(502, payload)
+
+            def do_GET(self) -> None:
+                self._forward("GET")
+
+            def do_POST(self) -> None:
+                raw_len = self.headers.get("Content-Length")
+                try:
+                    content_len = int(raw_len or 0)
+                except ValueError:
+                    self._send_bytes(400, b'{"error": "invalid Content-Length"}')
+                    return
+                if content_len < 0 or content_len > _MAX_PROXY_BODY_BYTES:
+                    self._send_bytes(413, b'{"error": "request body too large"}')
+                    return
+                raw_body = self.rfile.read(content_len) if content_len > 0 else b""
+                if self.path.rstrip("/").endswith("/chat/completions"):
+                    try:
+                        parsed = json.loads(raw_body.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        hardened, blocked = harden_openai_chat_payload(
+                            parsed, ocr_images=proxy.ocr_images
+                        )
+                        with proxy._stats_lock:
+                            proxy.requests_hardened += 1
+                            proxy.blocked_images += blocked
+                        raw_body = json.dumps(hardened).encode("utf-8")
+                self._forward("POST", raw_body)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                logger.debug("graphify-proxy: " + format, *args)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def __enter__(self) -> "_GraphifyPromptProxy":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
 
 # graphify reports files it dispatched but got nothing back for, e.g.
 # "[graphify] WARNING: 12/40 dispatched file(s) produced no nodes ...". That
@@ -104,12 +227,14 @@ class GraphifyUpdater:
         rescan_seconds: float = 3600,
         excludes: Iterable[str] | None = None,
         max_consecutive_failures: int = DEFAULT_MAX_CONSECUTIVE_FAILURES,
+        harden_prompts: bool = True,
     ) -> None:
         self.dest_root = Path(dest_root)
         self.server = server
         self.quiet_seconds = float(quiet_seconds)
         self.retry_seconds = float(retry_seconds)
         self.rescan_seconds = float(rescan_seconds)
+        self.harden_prompts = bool(harden_prompts)
         # gitignore-style patterns passed as --exclude on every extract run.
         self.excludes = [str(p) for p in excludes] if excludes is not None else list(DEFAULT_EXCLUDES)
         self.max_consecutive_failures = int(max_consecutive_failures)
@@ -121,6 +246,7 @@ class GraphifyUpdater:
         self._ledger_path = self._state_dir / f"graph-failures-{dest_digest}.json"
         self._consecutive_failures = 0
         self._escalated: list[str] = []
+        self._injection_excluded: dict[str, float] = {}
         self._surrender_logged = False
         self._last_unstamped: list[str] | None = None
         self._attempt_start = 0.0
@@ -284,6 +410,7 @@ class GraphifyUpdater:
             "reason": reason,
             "consecutive_failures": self._consecutive_failures,
             "excluded_files": len(self._escalated),
+            "injection_excluded_files": len(self._injection_excluded),
         }
 
     # -- failure ledger -------------------------------------------------------
@@ -312,9 +439,20 @@ class GraphifyUpdater:
         unstamped = data.get("last_unstamped")
         if isinstance(unstamped, list):
             self._last_unstamped = [str(p) for p in unstamped if isinstance(p, str) and p]
+        injection = data.get("injection_excluded")
+        if isinstance(injection, dict):
+            self._injection_excluded = {
+                str(path): float(mtime)
+                for path, mtime in injection.items()
+                if isinstance(path, str)
+                and path
+                and isinstance(mtime, (int, float))
+                and not isinstance(mtime, bool)
+            }
 
-    def _save_ledger(self, last_unstamped: list[str]) -> None:
-        self._last_unstamped = list(last_unstamped)
+    def _save_ledger(self, last_unstamped: list[str] | None) -> None:
+        if last_unstamped is not None:
+            self._last_unstamped = list(last_unstamped)
         try:
             # 0700 dir + 0600 file: the ledger inventories cabinet document
             # names (legal/medical/financial), so it stays private. Written
@@ -326,6 +464,7 @@ class GraphifyUpdater:
                 {
                     "consecutive_failures": self._consecutive_failures,
                     "escalated": self._escalated,
+                    "injection_excluded": self._injection_excluded,
                     "last_unstamped": last_unstamped,
                 },
                 indent=2,
@@ -359,7 +498,7 @@ class GraphifyUpdater:
             return []
         if not isinstance(manifest, dict) or not manifest:
             return []
-        patterns = list(self.excludes) + list(self._escalated)
+        patterns = list(self.excludes) + list(self._escalated) + list(self._injection_excluded)
         # Compile the pattern list once (fnmatch.translate -> one alternation):
         # testing every semantic file against every pattern one fnmatch at a
         # time is O(files x patterns) with a 256-entry regex cache that
@@ -487,6 +626,127 @@ class GraphifyUpdater:
         finally:
             self._update_lock.release()
 
+    def _scan_corpus_for_injections(self, force: bool = False) -> list[str]:
+        """Scan un-stamped/modified semantic corpus files for prompt injection.
+
+        Returns sorted relative paths to pass as ``--exclude`` to graphify so
+        poisoned documents (text, PDF, metadata, filename, or image OCR) never
+        enter the knowledge-graph extraction prompt.
+        """
+        manifest_path = self.dest_root / "graphify-out" / "manifest.json"
+        manifest: dict[str, Any] = {}
+        manifest_mtime = 0.0
+        try:
+            manifest_mtime = manifest_path.stat().st_mtime
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except (OSError, ValueError):
+            manifest = {}
+
+        patterns = list(self.excludes) + list(self._escalated)
+        combined = (
+            re.compile("|".join(f"(?:{fnmatch.translate(p)})" for p in patterns))
+            if patterns
+            else None
+        )
+
+        flagged: dict[str, float] = {}
+        cleared: set[str] = set()
+        root_prefix_len = len(str(self.dest_root)) + 1
+        stack = [self.dest_root]
+        while stack and len(flagged) < MAX_ESCALATED_TOTAL:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if len(flagged) >= MAX_ESCALATED_TOTAL:
+                            break
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if entry.name not in _IGNORED_DIRS:
+                                    stack.append(Path(entry.path))
+                                continue
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            ext = os.path.splitext(entry.name)[1].lower()
+                            if ext not in _SEMANTIC_EXTS:
+                                continue
+                            rel = entry.path[root_prefix_len:]
+                            if combined is not None and combined.match(rel):
+                                continue
+                            entry_mtime = entry.stat(follow_symlinks=False).st_mtime
+                            if (
+                                not force
+                                and rel in manifest
+                                and isinstance(manifest[rel], dict)
+                                and manifest[rel].get("semantic_hash")
+                                and entry_mtime <= manifest_mtime
+                            ):
+                                continue
+                            # Ledger persistence: a file already flagged with an
+                            # unchanged mtime is skipped (no repeated PDF render
+                            # + OCR on every update). A changed mtime re-opens
+                            # it for scanning.
+                            recorded = self._injection_excluded.get(rel)
+                            if not force and recorded is not None and entry_mtime <= recorded:
+                                continue
+
+                            signals: list[str] = list(detect_prompt_injection(rel))
+                            if not signals:
+                                if ext in _TEXT_SCAN_EXTS:
+                                    with open(entry.path, "rb") as fh:
+                                        raw_text = fh.read(32768).decode("utf-8", errors="replace")
+                                    signals = detect_prompt_injection(raw_text)
+                                elif ext == ".pdf":
+                                    meta = detect_file_metadata(Path(entry.path))
+                                    extracted = PDFExtractor().extract(meta)
+                                    signals = detect_injection_in_content(
+                                        extracted, filename_hint=entry.name, ocr_images=True
+                                    )
+                                elif ext in _IMAGE_SCAN_EXTS:
+                                    try:
+                                        from PIL import Image
+
+                                        with Image.open(entry.path) as img:
+                                            img.load()
+                                            signals = detect_injection_in_image(img)
+                                    except Exception:
+                                        # Fail closed: an image we cannot decode or
+                                        # screen is treated as suspicious instead of
+                                        # being silently forwarded to the LLM.
+                                        signals = ["image_scan_failed"]
+
+                            if signals:
+                                flagged[rel] = entry_mtime
+                            elif rel in self._injection_excluded:
+                                cleared.add(rel)
+                        except OSError:
+                            continue
+                        except Exception:
+                            logger.debug("Injection scan skipped %s due to read error", entry.path, exc_info=True)
+            except OSError:
+                continue
+
+        if len(flagged) >= MAX_ESCALATED_TOTAL:
+            logger.warning(
+                "Injection scan hit the %d-file cap; remaining corpus files were "
+                "not scanned this run (raise MAX_ESCALATED_TOTAL or narrow the corpus)",
+                MAX_ESCALATED_TOTAL,
+            )
+
+        # Persist: keep prior flags (unless force rebuilds from scratch), add
+        # new ones, and drop files that re-scanned clean after modification.
+        merged = {} if force else dict(self._injection_excluded)
+        merged.update(flagged)
+        for path in cleared:
+            merged.pop(path, None)
+        self._injection_excluded = merged
+        # Persist immediately: the exclusion must survive a restart and every
+        # update run, independent of the extract result that follows.
+        self._save_ledger(None)
+        return sorted(merged)
+
     def _run_update_once(self, force: bool) -> bool:
         if self.server is None:
             logger.warning(
@@ -503,11 +763,18 @@ class GraphifyUpdater:
             logger.warning("graphify CLI not found on PATH; graph not updated")
             return False
 
+        self._injection_excluded = self._scan_corpus_for_injections(force=force)
+        if self._injection_excluded:
+            logger.warning(
+                "graph update excluded %d file(s) due to suspected prompt injection (e.g. %s)",
+                len(self._injection_excluded),
+                ", ".join(list(self._injection_excluded)[:3]),
+            )
+
         env = dict(os.environ)
         # Hermes-style PYTHONPATH venvs break pydantic_core/openai inside the
         # graphify tool venv ("openai package is required" on every chunk).
         env.pop("PYTHONPATH", None)
-        env["OPENAI_BASE_URL"] = f"{self.server.url}/v1"
         env["OPENAI_MODEL"] = LOCAL_MODEL_NAME
         env["OPENAI_API_KEY"] = LOCAL_API_KEY
         if force:
@@ -523,11 +790,14 @@ class GraphifyUpdater:
             "1",
         ]
         # Pattern excludes first (*.xml etc.), then exact paths escalated after
-        # repeated extraction failures (escaped so graphify's gitignore engine
-        # treats them as literal paths, not pattern syntax). graphify persists
-        # the CLI excludes in graphify-out/.graphify_build.json, but passing
-        # them every run keeps the behavior independent of that sidecar file.
-        for pattern in list(self.excludes) + [self._gitignore_escape(p) for p in self._escalated]:
+        # repeated extraction failures or flagged for prompt injection (escaped
+        # so graphify's gitignore engine treats them as literal paths, not
+        # pattern syntax). graphify persists CLI excludes in
+        # graphify-out/.graphify_build.json, but passing them every run keeps
+        # the behavior independent of that sidecar file.
+        for pattern in list(self.excludes) + [
+            self._gitignore_escape(p) for p in list(self._escalated) + list(self._injection_excluded)
+        ]:
             cmd += ["--exclude", pattern]
         logger.info("Running graph update: %s", " ".join(cmd))
         self.server.begin_request()
@@ -539,7 +809,18 @@ class GraphifyUpdater:
             self.server, "managed_server_pid", lambda: (0, False)
         )()
         try:
-            result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            if self.harden_prompts:
+                with _GraphifyPromptProxy(self.server.url) as proxy:
+                    env["OPENAI_BASE_URL"] = f"{proxy.url}/v1"
+                    result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                    if proxy.blocked_images > 0:
+                        logger.warning(
+                            "graphify proxy omitted %d image(s) due to suspected visual prompt injection",
+                            proxy.blocked_images,
+                        )
+            else:
+                env["OPENAI_BASE_URL"] = f"{self.server.url}/v1"
+                result = subprocess.run(cmd, env=env, capture_output=True, text=True)
         finally:
             # Held for the WHOLE subprocess: the idle shutdown can never kill
             # the server mid-update.

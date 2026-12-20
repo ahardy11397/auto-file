@@ -14,6 +14,7 @@ import time
 from typing import Any, Optional
 
 from rich.console import Console
+from rich.markup import escape as escape_markup
 from rich.table import Table
 import typer
 
@@ -311,14 +312,17 @@ def sort(
             proposed_dest = "-"
         elif status_lower == "needs_review":
             # The file was left untouched in the inbox.
-            proposed_dest = "[dim]left in inbox[/dim]"
+            if res.details.get("reason") == "suspected_prompt_injection":
+                proposed_dest = "[dim]left in inbox (suspected prompt injection)[/dim]"
+            else:
+                proposed_dest = "[dim]left in inbox[/dim]"
         else:
-            proposed_dest = str(res.proposed_relative_path)
+            proposed_dest = escape_markup(str(res.proposed_relative_path))
 
         table.add_row(
-            res.original_path.name,
-            str(res.details.get("tool_selected", "-")),
-            str(res.details.get("date_value", "-")),
+            escape_markup(res.original_path.name),
+            escape_markup(str(res.details.get("tool_selected", "-"))),
+            escape_markup(str(res.details.get("date_value", "-"))),
             proposed_dest,
             status_style,
         )
@@ -686,6 +690,10 @@ def graph_status(
             f"[yellow]Unextractable files excluded:[/yellow] {info['excluded_files']}"
             " (ledger: ~/.local/state/auto-file/graph-failures-*.json)"
         )
+    if info.get("injection_excluded_files"):
+        console.print(
+            f"[yellow]Prompt-injection excluded files:[/yellow] {info['injection_excluded_files']}"
+        )
     if info["reason"] and not info["dirty"]:
         console.print(f"[yellow]Needs update:[/yellow] {info['reason']}")
     updater.stop()
@@ -909,18 +917,21 @@ def watch(
         elif status_lower == "duplicate_skipped":
             status_style = "[cyan]duplicate_skipped[/cyan]"
         elif status_lower == "needs_review":
-            status_style = "[magenta]needs_review — left in inbox[/magenta]"
+            if res.details.get("reason") == "suspected_prompt_injection":
+                status_style = "[magenta]needs_review — suspected prompt injection, left in inbox[/magenta]"
+            else:
+                status_style = "[magenta]needs_review — left in inbox[/magenta]"
         elif status_lower == "failed":
             status_style = "[red]failed[/red]"
         else:
-            status_style = res.status
+            status_style = escape_markup(res.status)
 
         if status_lower == "needs_review":
             destination = "[dim]left in inbox[/dim]"
         else:
-            destination = f"[blue]{res.proposed_relative_path}[/blue]"
+            destination = f"[blue]{escape_markup(str(res.proposed_relative_path))}[/blue]"
         console.print(
-            f"[bold cyan]Auto-Organized:[/bold cyan] {res.original_path.name} -> "
+            f"[bold cyan]Auto-Organized:[/bold cyan] {escape_markup(res.original_path.name)} -> "
             f"{destination} ({status_style})"
         )
 
