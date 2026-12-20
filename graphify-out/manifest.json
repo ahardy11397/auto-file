@@ -30,10 +30,10 @@
     "semantic_hash": "0f71fe270369ca31a0d2670e677a1398"
   },
   "src/auto_file/core/extractors/audio.py": {
-    "mtime": 1792374252.6125164,
-    "seen": 1792432441.1896946,
-    "ast_hash": "c8f080fc3afbb50fb541f49e9cfa0eca",
-    "semantic_hash": "c8f080fc3afbb50fb541f49e9cfa0eca"
+    "mtime": 1797786002.8964689,
+    "seen": 1797786126.3782942,
+    "ast_hash": "4f753532d50f555b9d0e3031785886b4",
+    "semantic_hash": ""
   },
   "src/auto_file/core/extractors/base.py": {
     "mtime": 1792374252.6126978,
@@ -54,10 +54,10 @@
     "semantic_hash": "c69aa16585efd43cdc85448e66a02b9c"
   },
   "src/auto_file/core/extractors/pdf.py": {
-    "mtime": 1792374252.6143684,
-    "seen": 1792432441.189702,
-    "ast_hash": "9caa9c73301aa1e2ae873229b1cf73ce",
-    "semantic_hash": "9caa9c73301aa1e2ae873229b1cf73ce"
+    "mtime": 1797786002.8964689,
+    "seen": 1797786126.3783145,
+    "ast_hash": "cfd5d13279b61fae49886fb3f5daae84",
+    "semantic_hash": ""
   },
   "src/auto_file/core/extractors/text.py": {
     "mtime": 1792374252.6145175,
@@ -66,9 +66,9 @@
     "semantic_hash": "d197eb5e0d4c3690e51e77e384fafcb7"
   },
   "src/auto_file/core/naming.py": {
-    "mtime": 1792374252.6146886,
-    "seen": 1792432441.1897056,
-    "ast_hash": "2f90e5ffbea4c011f9d68988a13f6626",
+    "mtime": 1797786002.8974688,
+    "seen": 1797786126.3783271,
+    "ast_hash": "0d8c32103b027bb40d7066a64ab758ef",
     "semantic_hash": ""
   },
   "src/auto_file/storage/__init__.py": {
@@ -162,9 +162,9 @@
     "semantic_hash": ""
   },
   "src/auto_file/core/understander.py": {
-    "mtime": 1796067762.8054488,
-    "seen": 1796067797.7963605,
-    "ast_hash": "0b1138c40a51a9b47e4e68c8d5de9d19",
+    "mtime": 1797786002.8974688,
+    "seen": 1797786126.3783424,
+    "ast_hash": "b941851352ce2a3fa17f1ae75c99e32e",
     "semantic_hash": ""
   },
   "tests/test_understander.py": {
@@ -174,15 +174,15 @@
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1795829338.1501663,
-    "seen": 1795829524.1257162,
-    "ast_hash": "7bf64fb4d252d9cca07c1ab2fcdb15a9",
+    "mtime": 1797538569.2900991,
+    "seen": 1797539294.205285,
+    "ast_hash": "3b322298ffad21c8f354213fca5527ac",
     "semantic_hash": ""
   },
   "src/auto_file/core/executor.py": {
-    "mtime": 1793304603.1254756,
-    "seen": 1793304693.7333126,
-    "ast_hash": "cc31a69ebf52366807d7bfefe12e9b88",
+    "mtime": 1797786002.8964689,
+    "seen": 1797786126.3782542,
+    "ast_hash": "f6eae145c001bb428862ee43e1d100c8",
     "semantic_hash": ""
   },
   "tests/test_executor.py": {
@@ -192,9 +192,9 @@
     "semantic_hash": ""
   },
   "src/auto_file/cli.py": {
-    "mtime": 1795877901.7584376,
-    "seen": 1795881436.0849097,
-    "ast_hash": "034d7674d761b4d2d6fcab1e9e63283f",
+    "mtime": 1797786002.8964689,
+    "seen": 1797786126.3782368,
+    "ast_hash": "281d5e9519adecf2afacc047d20d99d7",
     "semantic_hash": ""
   },
   "src/auto_file/config.py": {
@@ -210,9 +210,9 @@
     "semantic_hash": ""
   },
   "src/auto_file/core/watcher.py": {
-    "mtime": 1793304592.2535105,
-    "seen": 1793304693.7333379,
-    "ast_hash": "dc148bc2db3fb2c2bc328ce18229d713",
+    "mtime": 1797786002.8974688,
+    "seen": 1797786126.3783462,
+    "ast_hash": "1d95ef38ab45db2745fecfc8f6e52f4d",
     "semantic_hash": ""
   },
   "tests/test_watcher.py": {
@@ -222,15 +222,15 @@
     "semantic_hash": ""
   },
   "src/auto_file/core/taxonomy.py": {
-    "mtime": 1792617376.774873,
-    "seen": 1792618001.4672463,
-    "ast_hash": "9e68bb52fdcaac2e531206249363446e",
+    "mtime": 1797786002.8974688,
+    "seen": 1797786126.3783386,
+    "ast_hash": "4069d17313fc36271a8b28dde82951bf",
     "semantic_hash": ""
   },
   "tests/test_taxonomy.py": {
-    "mtime": 1792617837.5870988,
-    "seen": 1792618001.467276,
-    "ast_hash": "cb92e8eb9d8fdfefa07d57b89721472f",
+    "mtime": 1797786002.898469,
+    "seen": 1797786126.3784282,
+    "ast_hash": "3d631e7d15f9e17b3ced3e12b8ccb82e",
     "semantic_hash": ""
   },
   "docs/superpowers/specs/2026-10-18-config-driven-taxonomy-design.md": {
@@ -246,9 +246,9 @@
     "semantic_hash": ""
   },
   "tests/test_graphing.py": {
-    "mtime": 1796067757.5243824,
-    "seen": 1796067797.7963817,
-    "ast_hash": "5bf969fd25c81b67d550cf75186f046c",
+    "mtime": 1797786002.898469,
+    "seen": 1797786126.3783846,
+    "ast_hash": "69ea0472050b05f74c8c221a484b8300",
     "semantic_hash": ""
   },
   "docs/superpowers/plans/2026-11-27-graphify-document-graph.md": {
@@ -258,15 +258,27 @@
     "semantic_hash": ""
   },
   "docs/superpowers/specs/2026-11-27-graphify-document-graph-design.md": {
-    "mtime": 1795828359.302307,
-    "seen": 1795828525.8795974,
-    "ast_hash": "0b8da4e6ceef9afb9f0818b4ae9a1fc5",
+    "mtime": 1796324264.1483471,
+    "seen": 1797537916.4689023,
+    "ast_hash": "025541f66e0ece6d5e16900b9068262b",
     "semantic_hash": ""
   },
   "src/auto_file/core/graphing.py": {
-    "mtime": 1795828574.6315563,
-    "seen": 1795828605.9054217,
-    "ast_hash": "0085defb2a11e7a05e2b2e7cc8a037a0",
+    "mtime": 1797786002.8964689,
+    "seen": 1797786126.3783233,
+    "ast_hash": "b2f461e7a49f12a7e17998d1848bc89b",
+    "semantic_hash": ""
+  },
+  "src/auto_file/core/security.py": {
+    "mtime": 1797786033.3395293,
+    "seen": 1797786126.3783352,
+    "ast_hash": "780536a3cab4c690f7f9d0c050ed2045",
+    "semantic_hash": ""
+  },
+  "tests/test_security.py": {
+    "mtime": 1797786042.4085476,
+    "seen": 1797786126.3784246,
+    "ast_hash": "3ab16de8b8f8b38bd69c69b461e0e93e",
     "semantic_hash": ""
   }
 }
